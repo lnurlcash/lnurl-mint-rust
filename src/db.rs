@@ -36,6 +36,8 @@ pub enum StoreError {
     /// An address fee invoice that is paid already, expired, or not for the
     /// amount offered (LUD-26).
     FeeNotPayable,
+    /// An invoice an earlier melt is paying, or paid.
+    InvoiceUsed,
     Sql(rusqlite::Error),
 }
 
@@ -55,6 +57,9 @@ impl std::fmt::Display for StoreError {
             StoreError::KeyUsed => f.write_str("cx1 already used"),
             StoreError::UnknownUser => f.write_str("unknown user"),
             StoreError::FeeNotPayable => f.write_str("address fee invoice already paid or expired"),
+            StoreError::InvoiceUsed => {
+                f.write_str("Invoice already used by an earlier melt - use a fresh one.")
+            }
             StoreError::Sql(err) => write!(f, "database error: {err}"),
         }
     }
@@ -74,17 +79,64 @@ pub struct NoteRecord {
     pub pending: bool,
 }
 
-/// What an earlier rotate, split, merge or internal transfer of the same set
-/// of notes minted.
+/// What an earlier swap or internal transfer of the same set of notes
+/// minted: every output and its value, in the order of the request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Burn {
-    pub id: String,
-    pub id2: Option<String>,
-    pub amount1_msat: u64,
-    pub amount2_msat: Option<u64>,
-    /// The username an internal transfer credited, which picked `id` itself.
+    pub outputs: Vec<(String, u64)>,
+    /// The username an internal transfer credited, which picked the output
+    /// itself.
     pub to_username: Option<String>,
 }
+
+/// Where a `Q` stands (LUD-25's note states). `locked_at` is when this mint
+/// credited it, where a relative timelock starts; `None` for a `Q` it never
+/// credited, whose relative lock is not checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteState {
+    /// Never credited and never named by a mint invoice.
+    Unknown,
+    Outstanding {
+        amount_msat: u64,
+        locked_at: u64,
+    },
+    /// In a melt whose payment is in flight, or named by an open mint invoice.
+    Pending {
+        locked_at: Option<u64>,
+    },
+    /// Spent, or named by a mint invoice that expired unpaid.
+    Burned {
+        locked_at: Option<u64>,
+    },
+}
+
+impl NoteState {
+    pub fn locked_at(&self) -> u64 {
+        match *self {
+            NoteState::Unknown => 0,
+            NoteState::Outstanding { locked_at, .. } => locked_at,
+            NoteState::Pending { locked_at } | NoteState::Burned { locked_at } => {
+                locked_at.unwrap_or(0)
+            }
+        }
+    }
+}
+
+/// An unpaid, unexpired mint invoice naming a note: what a retry of its
+/// request is answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenMint {
+    pub payment_hash: String,
+    pub pr: String,
+    /// What the note will be worth: the invoice's quoted credit.
+    pub credit_msat: u64,
+    /// What the invoice was asked for.
+    pub requested_msat: Option<u64>,
+}
+
+/// How long a mint invoice stays open, which is how long the `Q` it names
+/// stays pending (LUD-25). The node's invoices expire with it.
+pub const MINT_INVOICE_EXPIRY_SECS: u64 = crate::ln::INVOICE_EXPIRY_SECS as u64;
 
 /// A registered share's note `Q` at an index, as hex, from the `cx1` on file:
 /// `None` for an index that derives no key.
@@ -289,6 +341,11 @@ impl NoteStore {
             ("mints", "username", "TEXT"),
             ("mints", "label", "TEXT"),
             ("burns", "to_username", "TEXT"),
+            // a swap mints any number of notes: every output, as JSON
+            // [[id, amount_msat], ...], beside lnurl-mint's first two
+            ("burns", "outputs", "TEXT"),
+            // what a mint invoice was asked for, so its retry is recognised
+            ("mints", "requested_msat", "INTEGER"),
         ] {
             add_column_if_missing(&conn, table, column, ddl)?;
         }
@@ -318,13 +375,15 @@ impl NoteStore {
 
     // ---- minting ----
 
-    /// Record an invoice that credits `note_id` with `amount_msat` once paid.
-    /// Refuses a `note_id` already in use, as a note or another mint's output.
+    /// Record an invoice for `requested_msat` that credits `note_id` with
+    /// `amount_msat` once paid. Refuses a `note_id` already in use, as a note
+    /// or another mint's output.
     pub fn create_mint(
         &self,
         payment_hash: &str,
         pr: &str,
         amount_msat: u64,
+        requested_msat: u64,
         note_id: &str,
     ) -> StoreResult<()> {
         let mut conn = self.conn();
@@ -333,9 +392,16 @@ impl NoteStore {
             return Err(StoreError::InUse);
         }
         tx.execute(
-            "INSERT INTO mints (payment_hash, pr, amount_msat, note_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![payment_hash, pr, amount_msat as i64, note_id, now() as i64],
+            "INSERT INTO mints (payment_hash, pr, amount_msat, requested_msat, note_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                payment_hash,
+                pr,
+                amount_msat as i64,
+                requested_msat as i64,
+                note_id,
+                now() as i64
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -350,16 +416,19 @@ impl NoteStore {
         payment_hash: &str,
         pr: &str,
         amount_msat: u64,
+        requested_msat: u64,
         username: &str,
         label: &str,
     ) -> StoreResult<()> {
         self.conn().execute(
-            "INSERT INTO mints (payment_hash, pr, amount_msat, username, label, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO mints (payment_hash, pr, amount_msat, requested_msat, username, label,
+                created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 payment_hash,
                 pr,
                 amount_msat as i64,
+                requested_msat as i64,
                 username,
                 label,
                 now() as i64
@@ -413,13 +482,34 @@ impl NoteStore {
         Ok(Some((note_id, amount_msat as u64)))
     }
 
-    /// The payment hash of the unpaid mint invoice that will credit `note_id`.
-    pub fn pending_mint_by_note_id(&self, note_id: &str) -> StoreResult<Option<String>> {
+    /// The open mint invoice naming `note_id`: unpaid and unexpired.
+    pub fn open_mint(&self, note_id: &str) -> StoreResult<Option<OpenMint>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT payment_hash FROM mints WHERE note_id = ?1 AND minted = 0",
-                [note_id],
+                "SELECT payment_hash, pr, amount_msat, requested_msat FROM mints
+                 WHERE note_id = ?1 AND minted = 0 AND created_at + ?2 > ?3",
+                params![note_id, MINT_INVOICE_EXPIRY_SECS as i64, now() as i64],
+                |row| {
+                    Ok(OpenMint {
+                        payment_hash: row.get(0)?,
+                        pr: row.get(1)?,
+                        credit_msat: row.get::<_, i64>(2)? as u64,
+                        requested_msat: row.get::<_, Option<i64>>(3)?.map(|a| a as u64),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The verify token a mint invoice was handed out with, so its retry
+    /// gets the same one.
+    pub fn mint_token(&self, payment_hash: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT token FROM verify_tokens WHERE payment_hash = ?1 AND kind = 'mint'",
+                [payment_hash],
                 |row| row.get(0),
             )
             .optional()?)
@@ -466,6 +556,11 @@ impl NoteStore {
                 },
             )
             .optional()?)
+    }
+
+    /// Where `note_id` stands, a mint invoice's output included.
+    pub fn note_state(&self, note_id: &str) -> StoreResult<NoteState> {
+        Ok(note_state_in(&self.conn(), note_id)?)
     }
 
     pub fn stats(&self) -> StoreResult<Stats> {
@@ -523,20 +618,29 @@ impl NoteStore {
         Ok(note_id)
     }
 
-    /// The outputs of an earlier rotate/split/merge of exactly this set of notes.
+    /// The outputs of an earlier swap or transfer of exactly this set of notes.
     pub fn find_burn(&self, note_ids: &[String]) -> StoreResult<Option<Burn>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, id2, amount1_msat, amount2_msat, to_username FROM burns
+                "SELECT id, id2, amount1_msat, amount2_msat, to_username, outputs FROM burns
                  WHERE burn_key = ?1",
                 [burn_key(note_ids)],
                 |row| {
+                    let id: String = row.get(0)?;
+                    let id2: Option<String> = row.get(1)?;
+                    let amount1 = row.get::<_, i64>(2)? as u64;
+                    let amount2 = row.get::<_, Option<i64>>(3)?.map(|a| a as u64);
+                    let outputs: Option<String> = row.get(5)?;
+                    // a burn from before swaps had at most two outputs
+                    let outputs = match outputs.and_then(|o| serde_json::from_str(&o).ok()) {
+                        Some(outputs) => outputs,
+                        None => std::iter::once((id, amount1))
+                            .chain(id2.zip(amount2))
+                            .collect(),
+                    };
                     Ok(Burn {
-                        id: row.get(0)?,
-                        id2: row.get(1)?,
-                        amount1_msat: row.get::<_, i64>(2)? as u64,
-                        amount2_msat: row.get::<_, Option<i64>>(3)?.map(|a| a as u64),
+                        outputs,
                         to_username: row.get(4)?,
                     })
                 },
@@ -548,9 +652,22 @@ impl NoteStore {
 
     /// Reserve notes for an in-flight melt without burning them. All or
     /// nothing; every other request naming one is refused as "pending".
+    /// Payments are keyed by hash, so an invoice another melt is paying, or
+    /// paid, is refused here, atomically with the reservation: that melt's
+    /// payment would settle this one for free. Once it failed and restored
+    /// its notes, the invoice may be melted into again.
     pub fn mark_pending(&self, note_ids: &[String], payment_hash: &str) -> StoreResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let used: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE pending = 1 AND pending_payment_hash = ?1)
+                 OR EXISTS(SELECT 1 FROM melts WHERE payment_hash = ?1 AND settled = 1)",
+            [payment_hash],
+            |row| row.get(0),
+        )?;
+        if used {
+            return Err(StoreError::InvoiceUsed);
+        }
         for id in note_ids {
             let pending: Option<i64> = tx
                 .query_row(
@@ -670,11 +787,13 @@ impl NoteStore {
             .query_row(
                 "SELECT COALESCE(label, note_id) FROM mints
                  WHERE payment_hash = ?1 AND minted = 0
-                   AND (note_id IS NOT NULL OR username IS NOT NULL)",
-                [payment_hash],
+                   AND (note_id IS NOT NULL OR username IS NOT NULL)
+                   AND created_at + ?2 > ?3",
+                params![payment_hash, MINT_INVOICE_EXPIRY_SECS as i64, now() as i64],
                 |row| row.get(0),
             )
             .optional()?;
+        // an expired mint invoice burned its Q: never paid late (LUD-25)
         if mint.is_some() {
             return Ok(mint);
         }
@@ -828,10 +947,11 @@ impl NoteStore {
     ) -> StoreResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        // LUD-26 answers a used share before a taken username
+        accept_key(&tx, xp_hex)?;
         if username_taken(&tx, username)? {
             return Err(StoreError::AlreadyRegistered);
         }
-        accept_key(&tx, xp_hex)?;
         tx.execute(
             "INSERT INTO usernames (username, cx1, nostr_pubkey, next_index) VALUES (?1, ?2, ?3, 0)",
             params![username, cx1_hex, nostr_pubkey_hex],
@@ -843,6 +963,39 @@ impl NoteStore {
     /// Whether `username` is registered, or held for an unpaid address fee.
     pub fn username_taken(&self, username: &str) -> StoreResult<bool> {
         Ok(username_taken(&self.conn(), username)?)
+    }
+
+    /// The username the share `cx1_hex` (as on file) is registered under, or
+    /// held for with the address fee invoice still unpaid: then that `pr` too.
+    pub fn registration_of(&self, cx1_hex: &str) -> StoreResult<Option<(String, Option<String>)>> {
+        let conn = self.conn();
+        let registered: Option<String> = conn
+            .query_row(
+                "SELECT username FROM usernames WHERE cx1 = ?1",
+                [cx1_hex],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(username) = registered {
+            return Ok(Some((username, None)));
+        }
+        Ok(conn
+            .query_row(
+                "SELECT username, pr FROM address_fees
+                 WHERE cx1 = ?1 AND paid = 0 AND expires_at > ?2",
+                params![cx1_hex, now() as i64],
+                |row| Ok((row.get(0)?, Some(row.get(1)?))),
+            )
+            .optional()?)
+    }
+
+    /// Whether this mint ever accepted a share with this `x(P)`.
+    pub fn key_accepted(&self, xp_hex: &str) -> StoreResult<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM accepted_keys WHERE xp = ?1)",
+            [xp_hex],
+            |row| row.get(0),
+        )?)
     }
 
     /// Hold `username` for a registration until its address fee invoice
@@ -865,10 +1018,10 @@ impl NoteStore {
     ) -> StoreResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        accept_key(&tx, xp_hex)?;
         if username_taken(&tx, username)? {
             return Err(StoreError::AlreadyRegistered);
         }
-        accept_key(&tx, xp_hex)?;
         tx.execute(
             "INSERT INTO address_fees (payment_hash, pr, username, cx1, nostr_pubkey,
                 amount_msat, label, created_at, expires_at)
@@ -925,10 +1078,10 @@ impl NoteStore {
     }
 
     /// Pay the address fee invoice `payment_hash` with notes this mint
-    /// issued: burn `note_ids`, worth `total_msat`, and register the held
-    /// username, all at once. The invoice must be unpaid, unexpired and for
-    /// exactly `total_msat`. Returns the username registered and the melt's
-    /// verify token.
+    /// issued: burn `note_ids` and register the held username, all at once.
+    /// The invoice must be unpaid, unexpired and for exactly `total_msat`,
+    /// what the melt pays of the notes' value. Returns the username
+    /// registered and the melt's verify token.
     pub fn pay_address_fee_with_notes(
         &self,
         note_ids: &[String],
@@ -1041,9 +1194,10 @@ fn swap_in(
             params![id, *amount as i64, locked_at],
         )?;
     }
+    let all = serde_json::to_string(outputs).expect("ids and amounts serialize");
     tx.execute(
-        "INSERT INTO burns (burn_key, id, id2, amount1_msat, amount2_msat, to_username)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO burns (burn_key, id, id2, amount1_msat, amount2_msat, to_username, outputs)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             burn_key(burn_ids),
             outputs[0].0,
@@ -1051,6 +1205,7 @@ fn swap_in(
             outputs[0].1 as i64,
             outputs.get(1).map(|o| o.1 as i64),
             to_username,
+            all,
         ],
     )?;
     Ok(())
@@ -1197,6 +1352,49 @@ fn id_in_use(conn: &Connection, note_id: &str) -> rusqlite::Result<bool> {
     )
 }
 
+fn note_state_in(conn: &Connection, note_id: &str) -> rusqlite::Result<NoteState> {
+    let note = conn
+        .query_row(
+            "SELECT amount_msat, locked_at, spent, pending FROM notes WHERE id = ?1",
+            [note_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((amount_msat, locked_at, spent, pending)) = note {
+        return Ok(match (spent, pending) {
+            (true, _) => NoteState::Burned {
+                locked_at: Some(locked_at),
+            },
+            (false, true) => NoteState::Pending {
+                locked_at: Some(locked_at),
+            },
+            (false, false) => NoteState::Outstanding {
+                amount_msat,
+                locked_at,
+            },
+        });
+    }
+    // named by a mint invoice: pending while it is open, burned once it
+    // expired unpaid. A paid one has its note above.
+    let open: Option<bool> = conn.query_row(
+        "SELECT MAX(created_at + ?2 > ?3) FROM mints WHERE note_id = ?1 AND minted = 0",
+        params![note_id, MINT_INVOICE_EXPIRY_SECS as i64, now() as i64],
+        |row| row.get::<_, Option<bool>>(0),
+    )?;
+    Ok(match open {
+        Some(true) => NoteState::Pending { locked_at: None },
+        Some(false) => NoteState::Burned { locked_at: None },
+        None => NoteState::Unknown,
+    })
+}
+
 fn restore_melt(
     tx: &rusqlite::Transaction<'_>,
     payment_hash: &str,
@@ -1223,6 +1421,14 @@ fn restore_melt(
          WHERE pending = 1 AND spent = 0 AND pending_payment_hash = ?1",
         [payment_hash],
     )?;
+    // the failed melt's verify answers "Not found" from now on, and a melt
+    // of the same note into the same pr is a new one, with its own (LUD-25)
+    if !restored.is_empty() {
+        tx.execute(
+            "DELETE FROM verify_tokens WHERE payment_hash = ?1 AND kind = 'melt'",
+            [payment_hash],
+        )?;
+    }
     Ok(restored)
 }
 
@@ -1281,7 +1487,7 @@ mod tests {
     }
 
     fn minted(store: &NoteStore, hash: &str, id: &str, amount: u64) {
-        store.create_mint(hash, "lnbc", amount, id).unwrap();
+        store.create_mint(hash, "lnbc", amount, amount, id).unwrap();
         assert_eq!(
             store.settle_mint(hash, &no_share).unwrap(),
             Some((id.to_string(), amount))
@@ -1304,7 +1510,7 @@ mod tests {
             .unwrap();
         let store = NoteStore::init(oldest).unwrap();
         assert_eq!(store.note_record("aa").unwrap().unwrap().amount_msat, 5000);
-        store.create_mint("h1", "lnbc", 7000, "bb").unwrap();
+        store.create_mint("h1", "lnbc", 7000, 7000, "bb").unwrap();
         assert_eq!(
             store.settle_mint("h1", &no_share).unwrap(),
             Some(("bb".into(), 7000))
@@ -1328,18 +1534,20 @@ mod tests {
             )
             .unwrap();
         let store = NoteStore::init(renamed).unwrap();
-        // an unpaid invoice from before still credits its note once paid
+        // an unpaid invoice from before, of unknown age, counts as expired
+        // (its Q burned) yet still credits its note if the node took it
         assert_eq!(
-            store.pending_mint_by_note_id("cc").unwrap().as_deref(),
-            Some("h2")
+            store.note_state("cc").unwrap(),
+            NoteState::Burned { locked_at: None }
         );
+        assert_eq!(store.open_mint("cc").unwrap(), None);
         assert_eq!(
             store.settle_mint("h2", &no_share).unwrap(),
             Some(("cc".into(), 9000))
         );
         // and a burn from before still answers its retry
         let burn = store.find_burn(&ids(&["dd"])).unwrap().unwrap();
-        assert_eq!((burn.id.as_str(), burn.amount1_msat), ("ee", 4000));
+        assert_eq!(burn.outputs, vec![("ee".to_string(), 4000)]);
     }
 
     #[test]
@@ -1351,7 +1559,7 @@ mod tests {
         assert_eq!(record.amount_msat, 5000);
         assert!(!record.spent);
         assert!(matches!(
-            store.create_mint("h2", "lnbc", 1, "q1"),
+            store.create_mint("h2", "lnbc", 1, 1, "q1"),
             Err(StoreError::InUse)
         ));
     }
@@ -1377,12 +1585,113 @@ mod tests {
             .unwrap();
         assert!(store.note_record("q1").unwrap().unwrap().spent);
         let burn = store.find_burn(&ids(&["q1", "q2"])).unwrap().unwrap();
-        assert_eq!(burn.id, "q3");
-        assert_eq!(burn.amount1_msat, 8000);
+        assert_eq!(burn.outputs, vec![("q3".to_string(), 8000)]);
         // a burned id can never be minted again
         assert!(matches!(
-            store.create_mint("h9", "lnbc", 1, "q1"),
+            store.create_mint("h9", "lnbc", 1, 1, "q1"),
             Err(StoreError::InUse)
+        ));
+    }
+
+    #[test]
+    fn every_q_answers_by_its_state() {
+        let store = NoteStore::in_memory().unwrap();
+        assert_eq!(store.note_state("q1").unwrap(), NoteState::Unknown);
+        // named by an open mint invoice: pending, and a retry finds it
+        store
+            .create_mint("h1", "lnbc1", 9000, 10_000, "q1")
+            .unwrap();
+        assert_eq!(
+            store.note_state("q1").unwrap(),
+            NoteState::Pending { locked_at: None }
+        );
+        store.issue_mint_token("h1").unwrap();
+        let open = store.open_mint("q1").unwrap().unwrap();
+        assert_eq!(
+            (open.pr.as_str(), open.credit_msat, open.requested_msat),
+            ("lnbc1", 9000, Some(10_000))
+        );
+        assert!(store.mint_token("h1").unwrap().is_some());
+        // paid: outstanding
+        store.settle_mint("h1", &no_share).unwrap();
+        assert!(matches!(
+            store.note_state("q1").unwrap(),
+            NoteState::Outstanding {
+                amount_msat: 9000,
+                ..
+            }
+        ));
+        assert_eq!(store.open_mint("q1").unwrap(), None);
+        // an expired one burned its Q, and is never paid late
+        store
+            .create_mint("h2", "lnbc2", 9000, 10_000, "q2")
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE mints SET created_at = 1 WHERE payment_hash = 'h2'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store.note_state("q2").unwrap(),
+            NoteState::Burned { locked_at: None }
+        );
+        assert_eq!(store.claimable("h2").unwrap(), None);
+        assert_eq!(store.open_mint("q2").unwrap(), None);
+        // mid-melt: pending; melted: burned
+        store.mark_pending(&ids(&["q1"]), "m1").unwrap();
+        assert!(matches!(
+            store.note_state("q1").unwrap(),
+            NoteState::Pending { locked_at: Some(_) }
+        ));
+        store.finalize_melt("m1", None).unwrap();
+        assert!(matches!(
+            store.note_state("q1").unwrap(),
+            NoteState::Burned { locked_at: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn a_swap_keeps_every_output_in_order() {
+        let store = NoteStore::in_memory().unwrap();
+        minted(&store, "h1", "q1", 5000);
+        let outputs = vec![
+            ("a".to_string(), 1500),
+            ("b".to_string(), 1),
+            ("c".to_string(), 3499),
+        ];
+        store.swap(&ids(&["q1"]), &outputs).unwrap();
+        assert_eq!(
+            store.find_burn(&ids(&["q1"])).unwrap().unwrap().outputs,
+            outputs
+        );
+        assert_eq!(store.note_record("b").unwrap().unwrap().amount_msat, 1);
+    }
+
+    #[test]
+    fn a_share_is_found_by_its_cx1() {
+        let store = NoteStore::in_memory().unwrap();
+        assert_eq!(store.registration_of("00").unwrap(), None);
+        assert!(!store.key_accepted("x0").unwrap());
+        store.register_username("alice", "00", "x0", None).unwrap();
+        assert_eq!(
+            store.registration_of("00").unwrap(),
+            Some(("alice".into(), None))
+        );
+        hold(&store, "f1", "bob", "x1", 3600);
+        assert_eq!(
+            store.registration_of("cx1-x1").unwrap(),
+            Some(("bob".into(), Some("lnbc".into())))
+        );
+        // a lapsed hold leaves its share used, but no longer bob's
+        hold(&store, "f2", "carol", "x2", -1);
+        assert_eq!(store.registration_of("cx1-x2").unwrap(), None);
+        assert!(store.key_accepted("x2").unwrap());
+        // a used share is answered before a taken username
+        assert!(matches!(
+            store.register_username("alice", "03", "x2", None),
+            Err(StoreError::KeyUsed)
         ));
     }
 
@@ -1416,19 +1725,28 @@ mod tests {
         ));
         assert_eq!(store.pending_melts().unwrap()["m1"], ids(&["q1"]));
         assert_eq!(store.restore_melt("m1").unwrap(), ids(&["q1"]));
-        // restored: the melt no longer stands, and no retry is answered OK
+        // restored: the melt no longer stands, no retry is answered OK, and
+        // its verify names nothing
         assert!(!store.melt_pending("m1").unwrap());
         assert_eq!(store.accepted_melt("q1", "lnbc").unwrap(), None);
+        assert_eq!(store.verify_token(&token).unwrap(), None);
+        // melted into the same invoice again: a new melt, a new token
         store.mark_pending(&ids(&["q1"]), "m1").unwrap();
+        let token = store.record_melt("m1", "lnbc", "q1").unwrap();
         assert_eq!(
             store.finalize_melt("m1", Some("pre")).unwrap(),
             (ids(&["q1"]), 5000)
         );
-        // settled: still the same melt to a retry
+        // settled: still the same melt to a retry, and its invoice used
         assert_eq!(
             store.accepted_melt("q1", "lnbc").unwrap().as_deref(),
             Some(token.as_str())
         );
+        minted(&store, "h9", "q9", 5000);
+        assert!(matches!(
+            store.mark_pending(&ids(&["q9"]), "m1"),
+            Err(StoreError::InvoiceUsed)
+        ));
         assert!(store.note_record("q1").unwrap().unwrap().spent);
         assert!(store.melt_settled("m1").unwrap());
         assert_eq!(store.melt_preimage("m1").unwrap().as_deref(), Some("pre"));
@@ -1456,7 +1774,7 @@ mod tests {
     #[test]
     fn only_unpaid_mint_invoices_are_claimable() {
         let store = NoteStore::in_memory().unwrap();
-        store.create_mint("h1", "lnbc", 5000, "q1").unwrap();
+        store.create_mint("h1", "lnbc", 5000, 5000, "q1").unwrap();
         assert_eq!(store.claimable("h1").unwrap().as_deref(), Some("q1"));
         assert_eq!(store.claimable("nobody").unwrap(), None);
         store.settle_mint("h1", &no_share).unwrap();
@@ -1479,10 +1797,10 @@ mod tests {
         store.register_username("alice", "00", "x0", None).unwrap();
         // two invoices, neither paid: no index is taken yet
         store
-            .create_address_mint("h1", "lnbc", 1000, "alice", "a1")
+            .create_address_mint("h1", "lnbc", 1000, 1000, "alice", "a1")
             .unwrap();
         store
-            .create_address_mint("h2", "lnbc", 2000, "alice", "a2")
+            .create_address_mint("h2", "lnbc", 2000, 2000, "alice", "a2")
             .unwrap();
         assert_eq!(store.claimable("h1").unwrap().as_deref(), Some("a1"));
         assert_eq!(

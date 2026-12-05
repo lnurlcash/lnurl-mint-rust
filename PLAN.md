@@ -158,11 +158,13 @@ These carry over lnurl-mint's invariants unchanged. Only the mechanism moves.
 
    The admin `reconcile` call runs the same pass on demand.
 
-### Rotate, split, merge, register
+### Swaps (rotate, split, merge), register
 
-These are pure DB plus core/kernel and contain no Lightning. They are ported
-from cln-mint as is: the burns table answers retries with the original result,
-split fees work as in cln-mint, and LUD-26 BIP-340 proofs include the domain.
+These are pure DB plus core/kernel and contain no Lightning. They were ported
+from cln-mint: the burns table answers retries with the original result (every
+output, since luds `67fbf61` made a swap one POST with any number of `p`),
+swaps are free, and LUD-26 proofs are BIP-340 signatures over tagged hashes
+that include the domain.
 Diff these against the Python behaviour in the conformance step, because
 cln-mint is newer here: it refuses legacy 65-byte `ck1`s and puts the domain
 into the registration proof.

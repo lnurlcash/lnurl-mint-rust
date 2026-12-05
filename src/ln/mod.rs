@@ -533,8 +533,12 @@ impl Ln {
         description: &Bolt11InvoiceDescription,
         label: &str,
     ) -> Result<Invoice> {
-        let node = self.node()?;
         let hash = sha256::Hash::hash(&self.mint_preimage(label));
+        #[cfg(test)]
+        if let (true, Some(key)) = (self.test_payments, self.test_key) {
+            return Ok(self.test_invoice(amount_msat, description, hash, key));
+        }
+        let node = self.node()?;
         let invoice = node
             .bolt11_payment()
             .receive_for_hash(
@@ -548,6 +552,41 @@ impl Ln {
             payment_hash: hex::encode(hash.to_byte_array()),
             bolt11: invoice.to_string(),
         })
+    }
+
+    /// A real BOLT-11 invoice, signed by the test node key, as the node
+    /// would issue for `hash`.
+    #[cfg(test)]
+    fn test_invoice(
+        &self,
+        amount_msat: u64,
+        description: &Bolt11InvoiceDescription,
+        hash: sha256::Hash,
+        key: ldk_node::bitcoin::secp256k1::SecretKey,
+    ) -> Invoice {
+        use ldk_node::{
+            bitcoin::secp256k1::Secp256k1,
+            lightning_invoice::{Currency, InvoiceBuilder},
+            lightning_types::payment::PaymentSecret,
+        };
+        let builder = InvoiceBuilder::new(Currency::Regtest);
+        let builder = match description {
+            Bolt11InvoiceDescription::Hash(h) => builder.description_hash(h.0),
+            Bolt11InvoiceDescription::Direct(d) => builder.description(d.to_string()),
+        };
+        let invoice = builder
+            .payment_hash(hash)
+            .payment_secret(PaymentSecret([1; 32]))
+            .current_timestamp()
+            .expiry_time(std::time::Duration::from_secs(INVOICE_EXPIRY_SECS.into()))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(amount_msat)
+            .build_signed(|m| Secp256k1::new().sign_ecdsa_recoverable(m, &key))
+            .expect("a valid test invoice");
+        Invoice {
+            payment_hash: hex::encode(hash.to_byte_array()),
+            bolt11: invoice.to_string(),
+        }
     }
 
     /// Parse a BOLT-11 invoice for this node's chain. Expired invoices are
@@ -568,10 +607,11 @@ impl Ln {
         })
     }
 
-    /// Start paying `bolt11`, spending at most `maxfee_msat` on routing. Its
-    /// outcome arrives as an event (`events.rs`). The payment id is the
-    /// payment hash, so a second send of one invoice is refused.
-    pub fn pay(&self, bolt11: &str, maxfee_msat: u64) -> Result<(), PayError> {
+    /// Start paying `bolt11`, spending at most `maxfee_msat` on routing. An
+    /// amountless invoice is paid `amount_msat`. Its outcome arrives as an
+    /// event (`events.rs`). The payment id is the payment hash, so a second
+    /// send of one invoice is refused.
+    pub fn pay(&self, bolt11: &str, amount_msat: u64, maxfee_msat: u64) -> Result<(), PayError> {
         #[cfg(test)]
         if self.test_payments {
             return Ok(());
@@ -583,7 +623,13 @@ impl Ln {
             max_total_routing_fee_msat: Some(maxfee_msat),
             ..Default::default()
         };
-        match node.bolt11_payment().send(&invoice, Some(params)) {
+        let sent = match invoice.amount_milli_satoshis() {
+            Some(_) => node.bolt11_payment().send(&invoice, Some(params)),
+            None => node
+                .bolt11_payment()
+                .send_using_amount(&invoice, amount_msat, Some(params)),
+        };
+        match sent {
             Ok(_) => Ok(()),
             Err(NodeError::DuplicatePayment) => Err(PayError::InFlight),
             // raised by LDK before it registers the payment: no route, an

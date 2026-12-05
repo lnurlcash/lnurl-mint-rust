@@ -1718,7 +1718,9 @@ dependencies = [
 
 [[package]]
 name = "lnurlcash-core"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710eb09b195941a11e459000d5eb2b5092832388f500010a7abd89a1ebfe6347"
 dependencies = [
  "bech32 0.12.0",
  "hex",

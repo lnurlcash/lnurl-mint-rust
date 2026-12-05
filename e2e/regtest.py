@@ -149,6 +149,13 @@ class Mint:
     def get(self, path: str) -> dict:
         return http("GET", f"{self.base}{path}")
 
+    def post(self, path: str, form: str) -> dict:
+        """A form-encoded POST, as a LUD-25 swap is sent."""
+        req = urllib.request.Request(f"{self.base}{path}", data=form.encode(), method="POST")
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+        with urllib.request.urlopen(req, timeout=30) as res:
+            return json.loads(res.read())
+
     def admin_get(self, path: str) -> dict:
         return http("GET", f"http://127.0.0.1:{self.admin}{path}")
 
@@ -216,7 +223,8 @@ def conformance(a: "Mint", b: "Mint") -> None:
     fresh = mint_note(a, b, 101, 60_000)
     spendable = mint_note(a, b, 102, 60_000)
     for name, extra in [
-        ("read-only + minted value", [f"--note={fresh}", "--paid=60000"]),
+        # 60000 msat paid, the 1000 msat base fee kept: the quoted credit
+        ("read-only + minted value", [f"--note={fresh}", "--paid=60000", "--credit=59000"]),
         ("spend", [f"--note={spendable}", "--spend"]),
     ]:
         run = subprocess.run(grader + extra, capture_output=True, text=True, timeout=600)
@@ -524,9 +532,11 @@ def main() -> None:
     # ---- mint: B pays A's invoice, A credits the note ----
     k1, h = bearer_note(1)
     pay_req = a.get("/.well-known/lnurlp/mint")
-    assert pay_req["tag"] == "payRequest" and pay_req["mintPubkey"] == a.node_id(), pay_req
+    assert pay_req["tag"] == "payRequest" and pay_req["lnurlcash"]["mintPubkey"] == a.node_id(), pay_req
     invoice = a.get(f"/p/cb?amount=100000&comment={h}")
-    assert "pr" in invoice, invoice
+    assert "pr" in invoice and invoice["lnurlcash"]["credit"] == 99_000, invoice
+    # the same request again is a retry: the same invoice (LUD-25)
+    assert a.get(f"/p/cb?amount=100000&comment={h}")["pr"] == invoice["pr"]
     b.admin_post("/node/pay", {"bolt11": invoice["pr"]})
     wait_for(lambda: a.get(f"/w?k1={k1}").get("maxWithdrawable") == 99_000, "note credited")
     # unguessable: a random token, never the invoice's 32-byte payment hash (LUD-25)
@@ -534,9 +544,10 @@ def main() -> None:
     verify = a.get(invoice["verify"].removeprefix(a.base))
     assert verify["settled"] is True and len(verify["preimage"]) == 64, verify
     note = a.get(f"/w?k1={k1}")
-    assert note["mintPubkey"] == a.node_id() and note["c"].startswith("cs990n1"), note
+    cash = note["lnurlcash"]
+    assert cash["mintPubkey"] == a.node_id() and cash["c"].startswith("cs990n1"), note
     assert note["payLink"] == f"{a.base}/.well-known/lnurlp/mint", note
-    log("minted 99000 msat (100000 paid, 1000 fee), certificate signed by the node key")
+    log("minted 99000 msat (100000 paid, 1000 fee, as quoted), certificate signed by the node key")
 
     mint_cli(a)
 
@@ -545,7 +556,8 @@ def main() -> None:
 
     # ---- rotate into a fresh note, then melt it to B ----
     k1b, hb = bearer_note(2)
-    assert a.get(f"/w/cb?k1={k1}&p1={hb}")["status"] == "OK"
+    # a swap is a form POST, its spends out of the URL (LUD-25)
+    assert a.post("/w/cb", f"k1={k1}&p={hb}")["status"] == "OK"
     out = b.admin_post("/node/invoice", {"amount_msat": 99_000, "description": "melt"})
     melt = a.get(f"/w/cb?k1={k1b}&pr={out['bolt11']}")
     assert melt["status"] == "OK", melt
@@ -553,7 +565,7 @@ def main() -> None:
     assert a.get(f"/w/cb?k1={k1b}&pr={out['bolt11']}") == melt
     wait_for(lambda: a.get(melt["verify"].removeprefix(a.base)).get("settled") is True, "note burned")
     assert a.get(f"/w?k1={k1b}")["maxWithdrawable"] == 0
-    assert a.get(f"/w/cb?k1={k1b}&p1={hb}")["reason"] == "already in use"
+    assert a.post("/w/cb", f"k1={k1b}&p={hb}")["reason"] == "already in use"
     verify = a.get(melt["verify"].removeprefix(a.base))
     assert (
         verify["settled"] is True

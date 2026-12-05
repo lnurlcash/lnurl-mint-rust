@@ -173,13 +173,19 @@ fn note_now(state: &AppState, note: &str) -> AdminResult {
         "not a cp1 or a bearer note's hash".to_string(),
     ))?;
     let Some(record) = state.store.note_record(&note_id).map_err(internal)? else {
-        let unpaid_mint = state
-            .store
-            .pending_mint_by_note_id(&note_id)
-            .map_err(internal)?;
-        return Ok(Json(
-            json!({"note_id": note_id, "status": "unknown", "unpaid_mint": unpaid_mint}),
-        ));
+        // never credited: named by an open mint invoice, by an expired one
+        // (its Q burned), or unknown (LUD-25's note states)
+        let unpaid_mint = state.store.open_mint(&note_id).map_err(internal)?;
+        let status = match state.store.note_state(&note_id).map_err(internal)? {
+            crate::db::NoteState::Pending { .. } => "pending",
+            crate::db::NoteState::Burned { .. } => "burned",
+            _ => "unknown",
+        };
+        return Ok(Json(json!({
+            "note_id": note_id,
+            "status": status,
+            "unpaid_mint": unpaid_mint.map(|m| m.payment_hash),
+        })));
     };
     let status = match (record.spent, record.pending) {
         (true, _) => "spent",
@@ -403,10 +409,13 @@ fn pay_now(state: &AppState, req: &Pay) -> AdminResult {
     let max_fee = req
         .max_fee_msat
         .unwrap_or_else(|| state.settings.melt_fee_limit_msat(amount));
-    state.ln.pay(&req.bolt11, max_fee).map_err(|e| match e {
-        crate::ln::PayError::NotSent(reason) => refused(anyhow::anyhow!(reason)),
-        crate::ln::PayError::InFlight => refused(anyhow::anyhow!("already in flight")),
-    })?;
+    state
+        .ln
+        .pay(&req.bolt11, amount, max_fee)
+        .map_err(|e| match e {
+            crate::ln::PayError::NotSent(reason) => refused(anyhow::anyhow!(reason)),
+            crate::ln::PayError::InFlight => refused(anyhow::anyhow!("already in flight")),
+        })?;
     Ok(Json(json!({"payment_hash": invoice.payment_hash})))
 }
 

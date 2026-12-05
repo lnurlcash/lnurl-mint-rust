@@ -194,18 +194,19 @@ fn domains_are_canonical() {
 }
 
 #[test]
-fn mint_credits_round_down_as_the_vectors_do() {
+fn mint_credits_whole_msat_as_the_vectors_do() {
     let v = &vectors("25")["fees"];
     for case in v["mint"].as_array().unwrap() {
         let settings = crate::state::Settings {
-            base_fee_msat: case["base_fee_msat"].as_u64().unwrap(),
-            fee_ppm: case["fee_ppm"].as_u64().unwrap(),
+            base_fee_msat: case["base_msat"].as_u64().unwrap(),
+            fee_ppm: case["ppm"].as_u64().unwrap(),
             ..crate::state::test_settings()
         };
-        assert_eq!(
-            settings.mint_credit_msat(case["amount_msat"].as_u64().unwrap()),
-            case["credited_msat"].as_u64().unwrap(),
-            "{case}"
-        );
+        let credit = settings.mint_credit_msat(case["amount_msat"].as_u64().unwrap());
+        match case["credited_msat"].as_u64() {
+            Some(credited) => assert_eq!(credit, credited, "{case}"),
+            // refused "insufficient value": under LUD-25's 1000 msat floor
+            None => assert!(credit < lnurlcash_core::fees::MIN_NOTE_MSAT, "{case}"),
+        }
     }
 }

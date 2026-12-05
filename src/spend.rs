@@ -21,6 +21,19 @@ pub const UNKNOWN_NOTE: &str = "unknown note";
 /// output already in use.
 pub const ALREADY_IN_USE: &str = "already in use";
 
+/// LUD-25's fixed reason for a spend, `p` or mint `comment` naming a `Q` in a
+/// melt whose payment is in flight, or named by an open mint invoice.
+pub const PENDING: &str = "pending";
+
+/// LUD-25's fixed reason for a mint that would credit, or a swap whose last
+/// `p` would be worth, less than 1000 msat.
+pub const INSUFFICIENT_VALUE: &str = "insufficient value";
+
+/// LUD-25's fixed reasons for a swap carrying more `k1` or `p` than this
+/// mint accepts.
+pub const TOO_MANY_K1: &str = "too many k1";
+pub const TOO_MANY_P: &str = "too many p";
+
 /// A decoded `k1`: the note it names.
 #[derive(Debug, Clone)]
 pub struct ParsedK1 {
