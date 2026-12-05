@@ -258,6 +258,14 @@ pub struct Ln {
     rgs_url: Option<String>,
     /// The graph's channel and node counts, and when they were taken.
     graph_counts: Mutex<Option<(Instant, usize, usize)>>,
+    /// Tests have no node, yet every note must be certified: a stand-in node
+    /// key that signs and names `mintPubkey` the way the node's would.
+    #[cfg(test)]
+    test_key: Option<ldk_node::bitcoin::secp256k1::SecretKey>,
+    /// Tests that melt: the node counts as running and every payment as
+    /// handed over, left in flight until the test settles or fails it.
+    #[cfg(test)]
+    test_payments: bool,
 }
 
 impl std::fmt::Debug for Ln {
@@ -300,6 +308,31 @@ impl Ln {
             lsp: None,
             rgs_url: None,
             graph_counts: Mutex::new(None),
+            #[cfg(test)]
+            test_key: None,
+            #[cfg(test)]
+            test_payments: false,
+        }
+    }
+
+    /// No node, but a node key that signs: what the HTTP tests run with.
+    #[cfg(test)]
+    pub fn with_test_key(network: Network, secret: [u8; 32]) -> Self {
+        Ln {
+            test_key: Some(
+                ldk_node::bitcoin::secp256k1::SecretKey::from_slice(&secret)
+                    .expect("a valid test key"),
+            ),
+            ..Ln::new(network)
+        }
+    }
+
+    /// A test node that also melts: see `test_payments`.
+    #[cfg(test)]
+    pub fn with_test_payments(network: Network, secret: [u8; 32]) -> Self {
+        Ln {
+            test_payments: true,
+            ..Ln::with_test_key(network, secret)
         }
     }
 
@@ -407,6 +440,10 @@ impl Ln {
             lsp: config.lsp,
             rgs_url: config.rgs_url,
             graph_counts: Mutex::new(None),
+            #[cfg(test)]
+            test_key: None,
+            #[cfg(test)]
+            test_payments: false,
         })
     }
 
@@ -427,6 +464,10 @@ impl Ln {
     /// melting are refused up front while it cannot, so no note is ever
     /// reserved for a payment that has no chance of leaving.
     pub fn ready(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.test_payments {
+            return Ok(());
+        }
         let node = self.node()?;
         if !node.status().is_running {
             bail!(NOT_RUNNING);
@@ -444,6 +485,11 @@ impl Ln {
 
     /// The node id: the `mintPubkey` certificates are signed with.
     pub fn node_id(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(key) = &self.test_key {
+            let secp = ldk_node::bitcoin::secp256k1::Secp256k1::new();
+            return Some(key.public_key(&secp).to_string());
+        }
         self.node.as_ref().map(|n| n.node_id().to_string())
     }
 
@@ -487,8 +533,12 @@ impl Ln {
         description: &Bolt11InvoiceDescription,
         label: &str,
     ) -> Result<Invoice> {
-        let node = self.node()?;
         let hash = sha256::Hash::hash(&self.mint_preimage(label));
+        #[cfg(test)]
+        if let (true, Some(key)) = (self.test_payments, self.test_key) {
+            return Ok(self.test_invoice(amount_msat, description, hash, key));
+        }
+        let node = self.node()?;
         let invoice = node
             .bolt11_payment()
             .receive_for_hash(
@@ -502,6 +552,41 @@ impl Ln {
             payment_hash: hex::encode(hash.to_byte_array()),
             bolt11: invoice.to_string(),
         })
+    }
+
+    /// A real BOLT-11 invoice, signed by the test node key, as the node
+    /// would issue for `hash`.
+    #[cfg(test)]
+    fn test_invoice(
+        &self,
+        amount_msat: u64,
+        description: &Bolt11InvoiceDescription,
+        hash: sha256::Hash,
+        key: ldk_node::bitcoin::secp256k1::SecretKey,
+    ) -> Invoice {
+        use ldk_node::{
+            bitcoin::secp256k1::Secp256k1,
+            lightning_invoice::{Currency, InvoiceBuilder},
+            lightning_types::payment::PaymentSecret,
+        };
+        let builder = InvoiceBuilder::new(Currency::Regtest);
+        let builder = match description {
+            Bolt11InvoiceDescription::Hash(h) => builder.description_hash(h.0),
+            Bolt11InvoiceDescription::Direct(d) => builder.description(d.to_string()),
+        };
+        let invoice = builder
+            .payment_hash(hash)
+            .payment_secret(PaymentSecret([1; 32]))
+            .current_timestamp()
+            .expiry_time(std::time::Duration::from_secs(INVOICE_EXPIRY_SECS.into()))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(amount_msat)
+            .build_signed(|m| Secp256k1::new().sign_ecdsa_recoverable(m, &key))
+            .expect("a valid test invoice");
+        Invoice {
+            payment_hash: hex::encode(hash.to_byte_array()),
+            bolt11: invoice.to_string(),
+        }
     }
 
     /// Parse a BOLT-11 invoice for this node's chain. Expired invoices are
@@ -522,10 +607,15 @@ impl Ln {
         })
     }
 
-    /// Start paying `bolt11`, spending at most `maxfee_msat` on routing. Its
-    /// outcome arrives as an event (`events.rs`). The payment id is the
-    /// payment hash, so a second send of one invoice is refused.
-    pub fn pay(&self, bolt11: &str, maxfee_msat: u64) -> Result<(), PayError> {
+    /// Start paying `bolt11`, spending at most `maxfee_msat` on routing. An
+    /// amountless invoice is paid `amount_msat`. Its outcome arrives as an
+    /// event (`events.rs`). The payment id is the payment hash, so a second
+    /// send of one invoice is refused.
+    pub fn pay(&self, bolt11: &str, amount_msat: u64, maxfee_msat: u64) -> Result<(), PayError> {
+        #[cfg(test)]
+        if self.test_payments {
+            return Ok(());
+        }
         let node = self.node().map_err(|e| PayError::NotSent(e.to_string()))?;
         let invoice = Bolt11Invoice::from_str(bolt11.trim())
             .map_err(|e| PayError::NotSent(format!("not a BOLT-11 invoice: {e}")))?;
@@ -533,7 +623,13 @@ impl Ln {
             max_total_routing_fee_msat: Some(maxfee_msat),
             ..Default::default()
         };
-        match node.bolt11_payment().send(&invoice, Some(params)) {
+        let sent = match invoice.amount_milli_satoshis() {
+            Some(_) => node.bolt11_payment().send(&invoice, Some(params)),
+            None => node
+                .bolt11_payment()
+                .send_using_amount(&invoice, amount_msat, Some(params)),
+        };
+        match sent {
             Ok(_) => Ok(()),
             Err(NodeError::DuplicatePayment) => Err(PayError::InFlight),
             // raised by LDK before it registers the payment: no route, an
@@ -564,6 +660,13 @@ impl Ln {
     /// Lightning signmessage is (sha256d of the prefixed message): r || s ||
     /// recovery id, as LUD-25's `cs1` wants.
     pub fn sign_message(&self, message: &str) -> Result<[u8; 65]> {
+        #[cfg(test)]
+        if let Some(key) = &self.test_key {
+            return signature_from_zbase32(&ldk_node::lightning::util::message_signing::sign(
+                message.as_bytes(),
+                key,
+            ));
+        }
         let node = self.node()?;
         signature_from_zbase32(&node.sign_message(message.as_bytes()))
     }

@@ -9,9 +9,30 @@ use lnurlcash_core::spend::{Spend, check_leaf, check_time_claim, decode_spend};
 
 pub use lnurlcash_core::spend::decode_note;
 
-/// What a key-path failure, an unknown note and a spent note all look like
-/// from outside: explaining a failed signature only helps someone guess.
-pub const INVALID_K1: &str = crate::db::INVALID_K1;
+/// A spend that does not open its note, or is no spend at all. Free text:
+/// explaining a failed signature only helps someone guess.
+pub const INVALID_K1: &str = "Invalid spend.";
+
+/// LUD-25's fixed reason for a spend or `p` naming a `Q` this mint never
+/// credited, at the informational GET and at the callback.
+pub const UNKNOWN_NOTE: &str = "unknown note";
+
+/// LUD-25's fixed reason for a spend that opens a burned `Q`, and for an
+/// output already in use.
+pub const ALREADY_IN_USE: &str = "already in use";
+
+/// LUD-25's fixed reason for a spend, `p` or mint `comment` naming a `Q` in a
+/// melt whose payment is in flight, or named by an open mint invoice.
+pub const PENDING: &str = "pending";
+
+/// LUD-25's fixed reason for a mint that would credit, or a swap whose last
+/// `p` would be worth, less than 1000 msat.
+pub const INSUFFICIENT_VALUE: &str = "insufficient value";
+
+/// LUD-25's fixed reasons for a swap carrying more `k1` or `p` than this
+/// mint accepts.
+pub const TOO_MANY_K1: &str = "too many k1";
+pub const TOO_MANY_P: &str = "too many p";
 
 /// A decoded `k1`: the note it names.
 #[derive(Debug, Clone)]

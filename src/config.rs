@@ -124,7 +124,7 @@ pub struct Config {
     #[arg(long, env = "MAX_SENDABLE_MSAT", default_value_t = 1_000_000_000)]
     pub max_sendable_msat: u64,
 
-    /// Flat mint fee in msat, also charged on every split.
+    /// Flat mint fee in msat. Swaps are free (LUD-25).
     #[arg(long, env = "BASE_FEE_MSAT", default_value_t = 1000)]
     pub base_fee_msat: u64,
 
@@ -140,7 +140,8 @@ pub struct Config {
     #[arg(long, env = "MIN_MINT_MSAT", default_value_t = 10_000)]
     pub min_mint_msat: u64,
 
-    /// Most notes a single callback may name.
+    /// Most `k1`, and most `p`, a single swap may carry (LUD-25 asks for at
+    /// least 20).
     #[arg(long, env = "MAX_K1S", default_value_t = 100)]
     pub max_k1s: usize,
 
@@ -152,7 +153,8 @@ pub struct Config {
     #[arg(long, env = "SUNSET_DATE")]
     pub sunset_date: Option<String>,
 
-    /// Serve LUD-21 /verify for mint invoices and melts.
+    /// Hand out LUD-21 `verify` for mint invoices. A melt's `verify` is
+    /// LUD-25's and always on.
     #[arg(long, env = "VERIFY_ENABLED", default_value_t = true, action = clap::ArgAction::Set)]
     pub verify_enabled: bool,
 

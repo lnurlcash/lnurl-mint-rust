@@ -1,12 +1,17 @@
 //! Shared state: the settings read at startup, the store and the node.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
 use crate::{db::NoteStore, ln::Ln};
 use anyhow::{Result, bail};
+use lnurlcash_core::{
+    fees::{MIN_NOTE_MSAT, MintFee, apply_mint_fee, gross_up_for_mint_fee},
+    spend::spend_domain_of,
+};
+use serde_json::{Value, json};
 
 /// Everything the HTTP handlers, the admin API and background tasks share.
 #[derive(Debug, Clone)]
@@ -18,7 +23,14 @@ pub struct AppState {
     /// Reconciliation leaves these alone: the node can report a payment
     /// unknown simply because the send has not reached it yet.
     pub in_flight_melts: Arc<Mutex<HashMap<String, usize>>>,
+    /// The keys after each registered share's next index, by the `cx1` on
+    /// file: the index they were derived from, and the `hex(Q)`s. A mint
+    /// `comment` naming one is refused (LUD-26).
+    pub share_keys: Arc<Mutex<HashMap<String, ShareKeys>>>,
 }
+
+/// A share's lookahead keys: the next index they start at, and their `hex(Q)`.
+pub type ShareKeys = (u32, HashSet<String>);
 
 impl AppState {
     pub fn new(settings: Settings, store: Arc<NoteStore>, ln: Ln) -> Self {
@@ -27,6 +39,7 @@ impl AppState {
             store,
             ln: Arc::new(ln),
             in_flight_melts: Arc::new(Mutex::new(HashMap::new())),
+            share_keys: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -112,11 +125,12 @@ impl Settings {
         (base, host)
     }
 
-    /// Every host this mint answers on: the domains a spend may be bound to.
+    /// Every host this mint answers on: the domains a spend may be bound to,
+    /// in LUD-25's form (lowercase, A-label, no port or trailing dot).
     pub fn spend_domains(&self) -> Vec<String> {
         let mut hosts = vec![];
         for url in std::iter::once(&self.base_url).chain(self.onion_url.as_ref()) {
-            if let Some(h) = hostname(url) {
+            if let Some(h) = spend_domain_of(url) {
                 if !hosts.contains(&h) {
                     hosts.push(h);
                 }
@@ -125,31 +139,50 @@ impl Settings {
         hosts
     }
 
-    /// The fee withheld from a mint of `amount_msat`, rounded up to a sat.
-    pub fn mint_fee_msat(&self, amount_msat: u64) -> u64 {
-        let percent = (amount_msat / 1_000_000) * self.fee_ppm
-            + ((amount_msat % 1_000_000) * self.fee_ppm) / 1_000_000;
-        (self.base_fee_msat + percent).div_ceil(1000) * 1000
+    /// The fees this mint advertises, as lnurlcash-core reads them.
+    pub fn mint_fee(&self) -> MintFee {
+        MintFee {
+            base_fee_msat: self.base_fee_msat,
+            fee_ppm: self.fee_ppm,
+        }
     }
 
-    /// The smallest amount worth advertising: one whose net clears `min_mint_msat`.
+    /// LUD-25's `lnurlcash.fees`, the same on the mint payRequest, every
+    /// Lightning Address and every note's withdrawRequest. A free mint says
+    /// so with zeros: the object is never left out.
+    pub fn fees_json(&self) -> Value {
+        json!({"base_msat": self.base_fee_msat, "ppm": self.fee_ppm})
+    }
+
+    /// What a mint of `amount_msat` credits, and what its invoice quotes
+    /// (LUD-25): `amount - base - floor(amount * ppm / 1e6)` in whole msat,
+    /// the same formula a wallet estimates with.
+    pub fn mint_credit_msat(&self, amount_msat: u64) -> u64 {
+        apply_mint_fee(amount_msat, self.mint_fee())
+    }
+
+    /// What a mint of `amount_msat` withholds.
+    pub fn mint_fee_msat(&self, amount_msat: u64) -> u64 {
+        amount_msat - self.mint_credit_msat(amount_msat)
+    }
+
+    /// The smallest amount worth advertising: one whose credit clears
+    /// `min_mint_msat`, and LUD-25's 1000 msat floor.
     pub fn min_sendable(&self) -> u64 {
-        let mut amount = self.min_sendable_msat.max(self.min_mint_msat);
-        // terminates: the fee is capped at 10% plus a constant
-        while amount.saturating_sub(self.mint_fee_msat(amount)) < self.min_mint_msat {
-            amount += 1000;
-        }
-        amount
+        let floor = self.min_mint_msat.max(MIN_NOTE_MSAT);
+        self.min_sendable_msat
+            .max(gross_up_for_mint_fee(floor, self.mint_fee()))
     }
 
     /// The largest value a freshly minted note can have.
     pub fn max_mintable(&self) -> u64 {
-        self.max_sendable_msat
-            .saturating_sub(self.mint_fee_msat(self.max_sendable_msat))
+        self.mint_credit_msat(self.max_sendable_msat)
     }
 
-    /// Routing budget for melting a note worth `amount_msat`: the mint fee it
-    /// paid, never under 0.5% or 5 sat.
+    /// Routing budget for melting a note worth `amount_msat`: never under
+    /// LUD-25's `floor(value * ppm / 1e6)`, and generous beyond it (0.5%,
+    /// at least 5 sat, or what a mint of that value withholds), since a
+    /// melt that fails for want of budget only restores the note.
     pub fn melt_fee_limit_msat(&self, amount_msat: u64) -> u64 {
         (amount_msat / 200)
             .max(5000)
@@ -161,36 +194,13 @@ impl Settings {
     }
 
     /// The address fee a registration is charged: none while registration
-    /// is disabled.
+    /// is disabled. LUD-26 advertises it nowhere: the registration's `pr`
+    /// is the quote.
     pub fn address_fee(&self) -> u64 {
         if self.username_registration_enabled {
             self.address_fee_msat
         } else {
             0
-        }
-    }
-
-    /// LUD-25's `Mint fees: <base>,<ppm>`, with LUD-26's address fee as a
-    /// third value where `with_address_fee` (the mint's own payRequest).
-    /// `None` when there is nothing to announce.
-    pub fn fees_entry(&self, with_address_fee: bool) -> Option<String> {
-        let address_fee = if with_address_fee {
-            self.address_fee()
-        } else {
-            0
-        };
-        if address_fee != 0 {
-            Some(format!(
-                "Mint fees: {},{},{address_fee}",
-                self.base_fee_msat, self.fee_ppm
-            ))
-        } else if self.has_fee() {
-            Some(format!(
-                "Mint fees: {},{}",
-                self.base_fee_msat, self.fee_ppm
-            ))
-        } else {
-            None
         }
     }
 }
@@ -223,33 +233,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fees_round_up_to_a_sat() {
-        let s = test_settings();
-        // 1000 + 0.2% of 1_000_000 = 3000
+    fn credits_are_whole_msat() {
+        let mut s = test_settings();
+        // 1_000_000 - 1000 - 0.2% of 1_000_000 = 997_000
+        assert_eq!(s.mint_credit_msat(1_000_000), 997_000);
         assert_eq!(s.mint_fee_msat(1_000_000), 3000);
-        // 1000 + 0.2% of 10_500 = 1021 -> 2000
-        assert_eq!(s.mint_fee_msat(10_500), 2000);
-        assert!(s.min_sendable() - s.mint_fee_msat(s.min_sendable()) >= s.min_mint_msat);
+        // 10_500 - 1000 - 21 = 9479: no longer rounded to a sat (luds 67fbf61)
+        assert_eq!(s.mint_credit_msat(10_500), 9479);
+        assert_eq!(s.mint_credit_msat(10_000_999), 9_979_998);
+        assert!(s.mint_credit_msat(s.min_sendable()) >= s.min_mint_msat);
+        (s.base_fee_msat, s.fee_ppm) = (0, 0);
+        assert_eq!(s.mint_credit_msat(10_999), 10_999);
+        // the credit floor holds with no configured minimum
+        s.min_mint_msat = 0;
+        s.min_sendable_msat = 1;
+        s.base_fee_msat = 1500;
+        assert_eq!(s.min_sendable(), 2500);
     }
 
     #[test]
-    fn the_address_fee_is_a_third_mint_fees_value() {
+    fn fees_are_one_object() {
         let mut s = test_settings();
-        assert_eq!(s.fees_entry(true).as_deref(), Some("Mint fees: 1000,2000"));
-        s.address_fee_msat = 21_000;
-        assert_eq!(
-            s.fees_entry(true).as_deref(),
-            Some("Mint fees: 1000,2000,21000")
-        );
-        assert_eq!(s.fees_entry(false).as_deref(), Some("Mint fees: 1000,2000"));
-        // an address fee alone is still announced
+        assert_eq!(s.fees_json(), json!({"base_msat": 1000, "ppm": 2000}));
+        // a msat base fee is fine now (luds 67fbf61)
+        s.base_fee_msat = 1500;
+        assert!(s.validate().is_ok());
         (s.base_fee_msat, s.fee_ppm) = (0, 0);
-        assert_eq!(s.fees_entry(true).as_deref(), Some("Mint fees: 0,0,21000"));
-        assert_eq!(s.fees_entry(false), None);
-        // registration disabled: nothing to charge for
+        assert_eq!(s.fees_json(), json!({"base_msat": 0, "ppm": 0}));
+        s.address_fee_msat = 21_000;
+        assert_eq!(s.address_fee(), 21_000);
         s.username_registration_enabled = false;
         assert_eq!(s.address_fee(), 0);
-        assert_eq!(s.fees_entry(true), None);
     }
 
     #[test]
@@ -261,5 +275,12 @@ mod tests {
             s.public_base_url(Some("evil.example")),
             "https://mint.example"
         );
+        // LUD-25's domain: A-label, without port or trailing dot
+        let s = Settings {
+            base_url: "https://Mïnt.Example.:8443/path".into(),
+            onion_url: None,
+            ..test_settings()
+        };
+        assert_eq!(s.spend_domains(), vec!["xn--mnt-zma.example"]);
     }
 }
