@@ -386,8 +386,12 @@ def electrum(b: "Mint") -> None:
     b.admin_post("/node/pay", {"bolt11": invoice["pr"]})
     wait_for(lambda: e.get(f"/w?k1={k1}").get("maxWithdrawable") == 39_000, "note minted on E", 60)
     out = b.admin_post("/node/invoice", {"amount_msat": 39_000, "description": "e melt"})
-    assert e.get(f"/w/cb?k1={k1}&pr={out['bolt11']}")["status"] == "OK"
-    wait_for(lambda: e.get(f"/w?k1={k1}").get("reason") == "already in use", "E's melt settled", 60)
+    melt = e.get(f"/w/cb?k1={k1}&pr={out['bolt11']}")
+    assert melt["status"] == "OK", melt
+    # LUD-25: a melt is followed by its verify; the GET answers 0 either way
+    wait_for(
+        lambda: e.get(melt["verify"].removeprefix(e.base)).get("settled") is True, "E's melt settled", 60
+    )
     assert b.admin_get(f"/node/invoice/{out['payment_hash']}")["paid"] is True
     log("E minted a note paid by B and melted it back to B")
     e.stop()
@@ -520,15 +524,18 @@ def main() -> None:
     # ---- mint: B pays A's invoice, A credits the note ----
     k1, h = bearer_note(1)
     pay_req = a.get("/.well-known/lnurlp/mint")
-    assert pay_req["tag"] == "payRequest", pay_req
+    assert pay_req["tag"] == "payRequest" and pay_req["mintPubkey"] == a.node_id(), pay_req
     invoice = a.get(f"/p/cb?amount=100000&comment={h}")
     assert "pr" in invoice, invoice
     b.admin_post("/node/pay", {"bolt11": invoice["pr"]})
     wait_for(lambda: a.get(f"/w?k1={k1}").get("maxWithdrawable") == 99_000, "note credited")
+    # unguessable: a random token, never the invoice's 32-byte payment hash (LUD-25)
+    assert len(invoice["verify"].rsplit("/", 1)[1]) == 32, invoice
     verify = a.get(invoice["verify"].removeprefix(a.base))
     assert verify["settled"] is True and len(verify["preimage"]) == 64, verify
     note = a.get(f"/w?k1={k1}")
     assert note["mintPubkey"] == a.node_id() and note["c"].startswith("cs990n1"), note
+    assert note["payLink"] == f"{a.base}/.well-known/lnurlp/mint", note
     log("minted 99000 msat (100000 paid, 1000 fee), certificate signed by the node key")
 
     mint_cli(a)
@@ -542,7 +549,11 @@ def main() -> None:
     out = b.admin_post("/node/invoice", {"amount_msat": 99_000, "description": "melt"})
     melt = a.get(f"/w/cb?k1={k1b}&pr={out['bolt11']}")
     assert melt["status"] == "OK", melt
-    wait_for(lambda: a.get(f"/w?k1={k1b}").get("reason") == "already in use", "note burned")
+    # a retry is the same melt, the same verify included (LUD-25)
+    assert a.get(f"/w/cb?k1={k1b}&pr={out['bolt11']}") == melt
+    wait_for(lambda: a.get(melt["verify"].removeprefix(a.base)).get("settled") is True, "note burned")
+    assert a.get(f"/w?k1={k1b}")["maxWithdrawable"] == 0
+    assert a.get(f"/w/cb?k1={k1b}&p1={hb}")["reason"] == "already in use"
     verify = a.get(melt["verify"].removeprefix(a.base))
     assert (
         verify["settled"] is True
@@ -584,7 +595,8 @@ def main() -> None:
     a.start()
     wait_for(lambda: a.admin_get("/pending")["pending_melts"] == {}, "unsent melt reconciled", 180)
     assert b.admin_get(f"/node/invoice/{unsent['payment_hash']}")["paid"] is True
-    assert a.get(f"/w?k1={k1c}").get("reason") == "already in use"
+    # pending_melts is empty: worth 0 is burned, not mid-melt
+    assert a.get(f"/w?k1={k1c}")["maxWithdrawable"] == 0
     log("restarted A after a crash before sending: the melt was sent then, B paid, note burned")
 
     # a fresh note for the next melt
@@ -614,7 +626,7 @@ def main() -> None:
 
     wait_for(resolved, "the killed melt resolved", 300)
     b_paid = b.admin_get(f"/node/invoice/{out['payment_hash']}")["paid"]
-    spent = a.get(f"/w?k1={k1c}").get("reason") == "already in use"
+    spent = a.get(f"/w?k1={k1c}")["maxWithdrawable"] == 0
     assert spent == b_paid, (spent, b_paid)
     stats = a.info()["stats"]
     log(

@@ -126,6 +126,53 @@ pub struct PaidAddressFee {
     pub registered: bool,
 }
 
+/// What a LUD-21 `verify` token stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyKind {
+    /// A mint invoice, a fixed identity's or an address mint's.
+    Mint,
+    /// A melt: the payment this mint makes.
+    Melt,
+    /// A melt into this mint's own address fee invoice (LUD-26).
+    AddressFee,
+}
+
+impl VerifyKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            VerifyKind::Mint => "mint",
+            VerifyKind::Melt => "melt",
+            VerifyKind::AddressFee => "address_fee",
+        }
+    }
+
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "mint" => Some(VerifyKind::Mint),
+            "melt" => Some(VerifyKind::Melt),
+            "address_fee" => Some(VerifyKind::AddressFee),
+            _ => None,
+        }
+    }
+}
+
+/// An unguessable LUD-21 `verify` token for `payment_hash`: LUD-25 forbids
+/// deriving one from the invoice, which others may know. `note_id` is the
+/// note a melt spends, so its retry finds the same token.
+fn issue_token_in(
+    conn: &Connection,
+    payment_hash: &str,
+    kind: VerifyKind,
+    note_id: Option<&str>,
+) -> rusqlite::Result<String> {
+    let token = hex::encode(rand::random::<[u8; 16]>());
+    conn.execute(
+        "INSERT INTO verify_tokens (token, payment_hash, kind, note_id) VALUES (?1, ?2, ?3, ?4)",
+        params![token, payment_hash, kind.as_str(), note_id],
+    )?;
+    Ok(token)
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -207,7 +254,13 @@ impl NoteStore {
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 paid INTEGER NOT NULL DEFAULT 0);
-             CREATE INDEX IF NOT EXISTS address_fees_username ON address_fees (username);",
+             CREATE INDEX IF NOT EXISTS address_fees_username ON address_fees (username);
+             CREATE TABLE IF NOT EXISTS verify_tokens (
+                token TEXT PRIMARY KEY,
+                payment_hash TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                note_id TEXT);
+             CREATE INDEX IF NOT EXISTS verify_tokens_note_id ON verify_tokens (note_id);",
         )?;
         // columns lnurl-mint renamed and added over time, for a database
         // carried over from it, in lnurl-mint's own order: renames first, so
@@ -580,10 +633,16 @@ impl NoteStore {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let restored = restore_melt(&tx, payment_hash)?;
-        tx.execute(
+        let forgotten = tx.execute(
             "DELETE FROM melts WHERE payment_hash = ?1 AND settled = 0",
             [payment_hash],
         )?;
+        if forgotten != 0 {
+            tx.execute(
+                "DELETE FROM verify_tokens WHERE payment_hash = ?1 AND kind = 'melt'",
+                [payment_hash],
+            )?;
+        }
         tx.commit()?;
         Ok(restored)
     }
@@ -660,12 +719,76 @@ impl NoteStore {
         Ok(grouped)
     }
 
-    pub fn record_melt(&self, payment_hash: &str, pr: &str) -> StoreResult<()> {
-        self.conn().execute(
+    /// Record a melt of `note_id` into `pr`, with its verify token, which
+    /// it returns.
+    pub fn record_melt(&self, payment_hash: &str, pr: &str, note_id: &str) -> StoreResult<String> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR IGNORE INTO melts (payment_hash, pr) VALUES (?1, ?2)",
             params![payment_hash, pr],
         )?;
-        Ok(())
+        let token = issue_token_in(&tx, payment_hash, VerifyKind::Melt, Some(note_id))?;
+        tx.commit()?;
+        Ok(token)
+    }
+
+    /// A verify token for a mint invoice.
+    pub fn issue_mint_token(&self, payment_hash: &str) -> StoreResult<String> {
+        Ok(issue_token_in(
+            &self.conn(),
+            payment_hash,
+            VerifyKind::Mint,
+            None,
+        )?)
+    }
+
+    /// The payment a verify token was handed out for, and what kind.
+    pub fn verify_token(&self, token: &str) -> StoreResult<Option<(String, VerifyKind)>> {
+        let row: Option<(String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT payment_hash, kind FROM verify_tokens WHERE token = ?1",
+                [token],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(hash, kind)| Some((hash, VerifyKind::parse(&kind)?))))
+    }
+
+    /// The verify token of the melt of `note_id` into `pr` this mint
+    /// accepted, while that melt stands: in flight, or settled and the note
+    /// burned by it. `None` once its payment failed and the note was
+    /// restored, or if there never was one. LUD-25 answers a retry with the
+    /// original `OK`, the same `verify` included.
+    pub fn accepted_melt(&self, note_id: &str, pr: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT t.token FROM verify_tokens t
+                 JOIN notes n ON n.id = t.note_id
+                 LEFT JOIN melts m ON t.kind = 'melt' AND m.payment_hash = t.payment_hash
+                 LEFT JOIN address_fees f
+                   ON t.kind = 'address_fee' AND f.payment_hash = t.payment_hash
+                 WHERE t.note_id = ?1
+                   AND lower(trim(COALESCE(m.pr, f.pr))) = lower(trim(?2))
+                   AND ((n.pending = 1 AND n.pending_payment_hash = t.payment_hash)
+                        OR (n.spent = 1 AND (m.settled = 1 OR f.paid = 1)))",
+                params![note_id, pr],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Whether a melt paying `payment_hash` still holds notes reserved: its
+    /// payment is in flight.
+    pub fn melt_pending(&self, payment_hash: &str) -> StoreResult<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes
+                WHERE pending = 1 AND spent = 0 AND pending_payment_hash = ?1)",
+            [payment_hash],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn melt_pr(&self, payment_hash: &str) -> StoreResult<Option<String>> {
@@ -804,13 +927,14 @@ impl NoteStore {
     /// Pay the address fee invoice `payment_hash` with notes this mint
     /// issued: burn `note_ids`, worth `total_msat`, and register the held
     /// username, all at once. The invoice must be unpaid, unexpired and for
-    /// exactly `total_msat`. Returns the username registered.
+    /// exactly `total_msat`. Returns the username registered and the melt's
+    /// verify token.
     pub fn pay_address_fee_with_notes(
         &self,
         note_ids: &[String],
         payment_hash: &str,
         total_msat: u64,
-    ) -> StoreResult<String> {
+    ) -> StoreResult<(String, String)> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let payable: bool = tx.query_row(
@@ -828,8 +952,11 @@ impl NoteStore {
             // the hold stood a moment ago: never burn for nothing
             return Err(StoreError::AlreadyRegistered);
         }
+        // a melt names one note: the token its retry finds
+        let note_id = (note_ids.len() == 1).then(|| note_ids[0].as_str());
+        let token = issue_token_in(&tx, payment_hash, VerifyKind::AddressFee, note_id)?;
         tx.commit()?;
-        Ok(paid.username)
+        Ok((paid.username, token))
     }
 
     /// Move a registered `username` to a new share without ever freeing it
@@ -1263,8 +1390,22 @@ mod tests {
     fn pending_notes_refuse_everything_until_resolved() {
         let store = NoteStore::in_memory().unwrap();
         minted(&store, "h1", "q1", 5000);
-        store.record_melt("m1", "lnbc").unwrap();
         store.mark_pending(&ids(&["q1"]), "m1").unwrap();
+        let token = store.record_melt("m1", "lnbc", "q1").unwrap();
+        assert_eq!(
+            store.verify_token(&token).unwrap(),
+            Some(("m1".into(), VerifyKind::Melt))
+        );
+        // unguessable: never the payment hash
+        assert_ne!(token, "m1");
+        assert_eq!(store.verify_token("m1").unwrap(), None);
+        // in flight, a retry into the same invoice finds the same melt
+        assert!(store.melt_pending("m1").unwrap());
+        assert_eq!(
+            store.accepted_melt("q1", " LNBC").unwrap().as_deref(),
+            Some(token.as_str())
+        );
+        assert_eq!(store.accepted_melt("q1", "lnbc2").unwrap(), None);
         assert!(matches!(
             store.swap(&ids(&["q1"]), &[("q2".into(), 5000)]),
             Err(StoreError::Pending)
@@ -1275,10 +1416,18 @@ mod tests {
         ));
         assert_eq!(store.pending_melts().unwrap()["m1"], ids(&["q1"]));
         assert_eq!(store.restore_melt("m1").unwrap(), ids(&["q1"]));
+        // restored: the melt no longer stands, and no retry is answered OK
+        assert!(!store.melt_pending("m1").unwrap());
+        assert_eq!(store.accepted_melt("q1", "lnbc").unwrap(), None);
         store.mark_pending(&ids(&["q1"]), "m1").unwrap();
         assert_eq!(
             store.finalize_melt("m1", Some("pre")).unwrap(),
             (ids(&["q1"]), 5000)
+        );
+        // settled: still the same melt to a retry
+        assert_eq!(
+            store.accepted_melt("q1", "lnbc").unwrap().as_deref(),
+            Some(token.as_str())
         );
         assert!(store.note_record("q1").unwrap().unwrap().spent);
         assert!(store.melt_settled("m1").unwrap());
@@ -1295,11 +1444,13 @@ mod tests {
     fn an_aborted_melt_frees_its_notes_and_its_invoice() {
         let store = NoteStore::in_memory().unwrap();
         minted(&store, "h1", "q1", 5000);
-        store.record_melt("m1", "lnbc").unwrap();
         store.mark_pending(&ids(&["q1"]), "m1").unwrap();
+        let token = store.record_melt("m1", "lnbc", "q1").unwrap();
         assert_eq!(store.abort_melt("m1").unwrap(), ids(&["q1"]));
         assert!(!store.note_record("q1").unwrap().unwrap().pending);
         assert_eq!(store.melt_pr("m1").unwrap(), None);
+        // a melt that never left was never accepted: its token is gone too
+        assert_eq!(store.verify_token(&token).unwrap(), None);
     }
 
     #[test]
@@ -1516,18 +1667,20 @@ mod tests {
             Err(StoreError::FeeNotPayable)
         ));
         // a note mid-melt pays nothing
-        store.record_melt("m1", "lnbc").unwrap();
         store.mark_pending(&ids(&["q2"]), "m1").unwrap();
+        store.record_melt("m1", "lnbc", "q2").unwrap();
         assert!(matches!(
             store.pay_address_fee_with_notes(&ids(&["q2"]), "f1", 21_000),
             Err(StoreError::Pending)
         ));
         store.restore_melt("m1").unwrap();
+        let (username, token) = store
+            .pay_address_fee_with_notes(&ids(&["q2"]), "f1", 21_000)
+            .unwrap();
+        assert_eq!(username, "alice");
         assert_eq!(
-            store
-                .pay_address_fee_with_notes(&ids(&["q2"]), "f1", 21_000)
-                .unwrap(),
-            "alice"
+            store.verify_token(&token).unwrap(),
+            Some(("f1".into(), VerifyKind::AddressFee))
         );
         assert!(store.note_record("q2").unwrap().unwrap().spent);
         assert!(!store.note_record("q1").unwrap().unwrap().spent);

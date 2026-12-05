@@ -21,7 +21,7 @@ use secp256k1::{XOnlyPublicKey, schnorr};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    db::{self, StoreError},
+    db::{self, StoreError, VerifyKind},
     ln::{INVOICE_EXPIRY_SECS, PayError, PayStatus},
     spend,
     state::AppState,
@@ -36,6 +36,10 @@ pub enum MintError {
 }
 
 pub type MintResult<T> = Result<T, MintError>;
+
+/// Why a note can't be described or minted right now: its certificate
+/// can't be signed.
+const CERTIFICATES_UNAVAILABLE: &str = "Notes cannot be certified right now - try again later.";
 
 fn reject<T>(reason: impl Into<String>) -> MintResult<T> {
     Err(MintError::Reject(reason.into()))
@@ -229,15 +233,29 @@ impl AppState {
         self.ln.node_id()
     }
 
-    /// A `cs1` certificate over `(domain, Q, amount)`, signed by this node.
-    /// `None` if signing failed: the mutation it belongs to still stands.
-    fn certificate(&self, domain: &str, note_id: &str, amount_msat: u64) -> Option<String> {
-        let message = note_signature_message_for_hash(note_id, domain, amount_msat)?;
+    /// The node id every note's certificate is signed with, which LUD-25
+    /// puts on every withdrawRequest. Without a node there is none, and no
+    /// note can be described.
+    fn signer(&self) -> MintResult<String> {
+        match self.mint_pubkey() {
+            Some(key) => Ok(key),
+            None => reject(CERTIFICATES_UNAVAILABLE),
+        }
+    }
+
+    /// A `cs1` certificate over `(domain, Q, amount)`, signed by this node at
+    /// its own clock's now, never ahead of it (LUD-25). Every note is
+    /// certified, so a failure to sign is an error, never a missing `c`.
+    fn certificate(&self, domain: &str, note_id: &str, amount_msat: u64) -> MintResult<String> {
+        let t = u32::try_from(db::now())
+            .map_err(|_| MintError::Internal(anyhow::anyhow!("the clock is past 2106")))?;
+        let message = note_signature_message_for_hash(note_id, domain, amount_msat, t)
+            .ok_or_else(|| MintError::Internal(anyhow::anyhow!("no domain in {domain:?}")))?;
         match self.ln.sign_message(&message) {
-            Ok(sig) => Some(encode_cs1_with_amount(amount_msat, &sig)),
+            Ok(sig) => Ok(encode_cs1_with_amount(amount_msat, &sig, t)),
             Err(e) => {
-                log::debug!("could not certify a note: {e:#}");
-                None
+                log::warn!("could not certify a note: {e:#}");
+                reject(CERTIFICATES_UNAVAILABLE)
             }
         }
     }
@@ -288,6 +306,8 @@ impl AppState {
             "maxSendable": self.settings.max_sendable_msat,
             "metadata": self.pay_metadata(&name, &host)?,
             "withdrawLink": format!("{base}/w"),
+            // the key every note's certificate is signed with (LUD-25)
+            "mintPubkey": self.mint_pubkey(),
             // a registered address always mints onto its own share, so a
             // comment could never reach its holder (LUD-26)
             "commentAllowed": if own { Some(64) } else { None },
@@ -324,7 +344,7 @@ impl AppState {
         if amount > s.max_sendable_msat {
             return reject("Amount too high.");
         }
-        let net = amount - s.mint_fee_msat(amount).min(amount);
+        let net = s.mint_credit_msat(amount);
         if net < s.min_mint_msat {
             return reject(format!(
                 "Amount too low to mint a note (min {} msat net of fees).",
@@ -369,7 +389,7 @@ impl AppState {
                 if self.store.note_record(&note_id)?.is_some()
                     || self.store.pending_mint_by_note_id(&note_id)?.is_some()
                 {
-                    return reject("already in use");
+                    return reject(spend::ALREADY_IN_USE);
                 }
                 let invoice = self
                     .ln
@@ -380,11 +400,20 @@ impl AppState {
                 invoice
             }
         };
+        // unguessable: never the payment hash, which the payer's wallet,
+        // and anyone it shows the invoice to, knows (LUD-25)
+        let verify = match s.verify_enabled {
+            true => Some(format!(
+                "{base}/verify/{}",
+                self.store.issue_mint_token(&invoice.payment_hash)?
+            )),
+            false => None,
+        };
         Ok(compact(json!({
             "pr": invoice.bolt11,
             "routes": [],
             "disposable": false,
-            "verify": s.verify_enabled.then(|| format!("{base}/verify/{}", invoice.payment_hash)),
+            "verify": verify,
         })))
     }
 
@@ -416,7 +445,7 @@ impl AppState {
             }
         }
         if record.spent {
-            return reject("already in use");
+            return reject(spend::ALREADY_IN_USE);
         }
         if record.pending {
             return reject("pending");
@@ -438,43 +467,74 @@ impl AppState {
         Ok(json!({"status": "OK"}))
     }
 
-    /// `GET /verify/<payment_hash>`: LUD-21, for a mint invoice or a melt.
-    /// Settlement is what the store recorded from the node's own events; a
-    /// mint's preimage is recomputed by the node, never stored.
-    pub fn verify(&self, payment_hash: &str) -> MintResult<Value> {
-        if !self.settings.verify_enabled {
+    /// `GET /verify/<token>`: LUD-21, for a mint invoice or a melt, by the
+    /// unguessable token handed out with it. Settlement is what the store
+    /// recorded from the node's own events; a mint's preimage is recomputed
+    /// by the node, never stored. `verify_enabled` gates mint invoices only:
+    /// a melt's `verify` is LUD-25's, always on.
+    pub fn verify(&self, token: &str) -> MintResult<Value> {
+        let Some((payment_hash, kind)) = self.store.verify_token(token)? else {
             return reject("Not found");
+        };
+        let payment_hash = payment_hash.as_str();
+        match kind {
+            VerifyKind::Mint => {
+                let Some(pr) = self.store.mint_pr(payment_hash)? else {
+                    return reject("Not found");
+                };
+                if !self.settings.verify_enabled {
+                    return reject("Not found");
+                }
+                let settled = self.store.mint_settled(payment_hash)?;
+                Ok(compact(json!({
+                    "status": "OK",
+                    "settled": settled,
+                    "preimage": match self.store.mint_preimage_label(payment_hash)? {
+                        Some(label) if settled => Some(hex::encode(self.ln.mint_preimage(&label))),
+                        _ => None,
+                    },
+                    "pr": pr,
+                })))
+            }
+            VerifyKind::AddressFee => {
+                let Some(fee) = self.store.address_fee(payment_hash)? else {
+                    return reject("Not found");
+                };
+                Ok(compact(json!({
+                    "status": "OK",
+                    "settled": fee.paid,
+                    "preimage": fee.paid.then(|| hex::encode(self.ln.mint_preimage(&fee.label))),
+                    "pr": fee.pr,
+                })))
+            }
+            VerifyKind::Melt => {
+                let Some(pr) = self.store.melt_pr(payment_hash)? else {
+                    return reject("Not found");
+                };
+                let settled = self.store.melt_settled(payment_hash)?;
+                // neither settled nor holding its note: the payment failed
+                // and the note is outstanding again (LUD-25)
+                if !settled && !self.store.melt_pending(payment_hash)? {
+                    return reject("Not found");
+                }
+                Ok(compact(json!({
+                    "status": "OK",
+                    "settled": settled,
+                    "preimage": if settled { self.store.melt_preimage(payment_hash)? } else { None },
+                    "pr": pr,
+                })))
+            }
         }
-        if let Some(pr) = self.store.mint_pr(payment_hash)? {
-            let settled = self.store.mint_settled(payment_hash)?;
-            return Ok(compact(json!({
-                "status": "OK",
-                "settled": settled,
-                "preimage": match self.store.mint_preimage_label(payment_hash)? {
-                    Some(label) if settled => Some(hex::encode(self.ln.mint_preimage(&label))),
-                    _ => None,
-                },
-                "pr": pr,
-            })));
-        }
-        if let Some(fee) = self.store.address_fee(payment_hash)? {
-            return Ok(compact(json!({
-                "status": "OK",
-                "settled": fee.paid,
-                "preimage": fee.paid.then(|| hex::encode(self.ln.mint_preimage(&fee.label))),
-                "pr": fee.pr,
-            })));
-        }
-        if let Some(pr) = self.store.melt_pr(payment_hash)? {
-            let settled = self.store.melt_settled(payment_hash)?;
-            return Ok(compact(json!({
-                "status": "OK",
-                "settled": settled,
-                "preimage": if settled { self.store.melt_preimage(payment_hash)? } else { None },
-                "pr": pr,
-            })));
-        }
-        reject("Not found")
+    }
+
+    /// A melt's `OK`: what it answered first, and every retry since.
+    fn melt_answer(&self, pr: &str, token: &str, request_host: Option<&str>) -> Value {
+        let (base, _) = self.settings.public_base_url_and_host(request_host);
+        json!({
+            "status": "OK",
+            "pr": pr,
+            "verify": format!("{base}/verify/{token}"),
+        })
     }
 
     // ---- withdrawRequest (redeeming) ----
@@ -486,7 +546,7 @@ impl AppState {
             return reject(spend::INVALID_K1);
         };
         let Some(record) = self.store.note_record(&parsed.note_id)? else {
-            return reject(spend::INVALID_K1);
+            return reject(spend::UNKNOWN_NOTE);
         };
         if let Some(reason) = spend::verify(
             &parsed,
@@ -507,41 +567,43 @@ impl AppState {
         request_host: Option<&str>,
     ) -> MintResult<Value> {
         let (note_id, record) = match (k1, p) {
-            (Some(k1), None) => self.verified_note(k1).map_err(|e| match e {
-                MintError::Reject(r) if r == spend::INVALID_K1 => {
-                    MintError::Reject("Unknown note.".into())
-                }
-                other => other,
-            })?,
+            (Some(k1), None) => self.verified_note(k1)?,
             (None, Some(p)) => {
                 let Some(note_id) = spend::note_id_of_ref(p) else {
-                    return reject("Unknown note.");
+                    return reject("Invalid p.");
                 };
                 match self.store.note_record(&note_id)? {
                     Some(record) => (note_id, record),
-                    None => return reject("Unknown note."),
+                    None => return reject(spend::UNKNOWN_NOTE),
                 }
             }
             _ => return reject("Specify exactly one of k1 or p."),
         };
-        // what a recovery scan counts as a used index (LUD-26)
-        if record.spent {
-            return reject("already in use");
-        }
-        // a note mid-melt must not be advertised as withdrawable
-        if record.pending {
-            return reject("pending");
-        }
+        let mint_pubkey = self.signer()?;
+        // A burned note, or one mid-melt, is worth 0 and uncertified: never
+        // advertised as withdrawable, yet still a note, which a LUD-26
+        // recovery scan counts as a used index (LUD-25). The callback says
+        // which: "already in use" or "pending".
+        let (value, c) = if record.spent || record.pending {
+            (0, None)
+        } else {
+            let domain = self.domain(request_host);
+            let c = self.certificate(&domain, &note_id, record.amount_msat)?;
+            (record.amount_msat, Some(c))
+        };
         let (base, host) = self.settings.public_base_url_and_host(request_host);
         Ok(compact(json!({
             "tag": "withdrawRequest",
             "callback": format!("{base}/w/cb"),
             "k1": k1,
-            "minWithdrawable": record.amount_msat,
-            "maxWithdrawable": record.amount_msat,
+            "minWithdrawable": value,
+            "maxWithdrawable": value,
             "defaultDescription": format!("lnurlcash bearer note on {host}"),
-            "mintPubkey": self.mint_pubkey(),
-            "c": self.certificate(&self.domain(request_host), &note_id, record.amount_msat),
+            // LUD-19: the mint payRequest, which tells a wallet this link is
+            // a note, not a one-shot voucher (LUD-25)
+            "payLink": format!("{base}/.well-known/lnurlp/mint"),
+            "mintPubkey": mint_pubkey,
+            "c": c,
         })))
     }
 
@@ -569,6 +631,10 @@ impl AppState {
         }
         if s.sunset_mint && amount.is_some() {
             return reject("This mint is sunsetting - splitting is disabled.");
+        }
+        // LUD-25: a split's amount is whole satoshis
+        if amount.is_some_and(|a| !a.is_multiple_of(1000)) {
+            return reject("amount must be whole satoshis.");
         }
         // outputs are validated before any note is touched
         let (mut p1_id, mut p2_id) = (None, None);
@@ -612,20 +678,27 @@ impl AppState {
                     && recorded_amount == amount
                 {
                     let c2 = match (&burn.id2, burn.amount2_msat) {
-                        (Some(id2), Some(a2)) => self.certificate(&domain, id2, a2),
+                        (Some(id2), Some(a2)) => Some(self.certificate(&domain, id2, a2)?),
                         _ => None,
                     };
                     return Ok(compact(json!({
                         "status": "OK",
-                        "c": self.certificate(&domain, &burn.id, burn.amount1_msat),
+                        "c": self.certificate(&domain, &burn.id, burn.amount1_msat)?,
                         "c2": c2,
                     })));
                 }
             }
         }
+        // a retried melt, the same note into the same invoice, gets its
+        // original answer while that melt stands: pending or settled (LUD-25)
+        if let Some(pr) = pr {
+            if let Some(token) = self.store.accepted_melt(&note_ids[0], pr)? {
+                return Ok(self.melt_answer(pr, &token, request_host));
+            }
+        }
         // a burned note, or a retry naming other outputs (LUD-25)
         if notes.iter().any(|(_, r)| r.spent) {
-            return reject("already in use");
+            return reject(spend::ALREADY_IN_USE);
         }
         if notes.iter().any(|(_, r)| r.pending) {
             return reject("pending");
@@ -649,24 +722,21 @@ impl AppState {
                 return reject("insufficient value");
             };
             let p2_id = p2_id.expect("validated above");
+            // certified first: a note that can't be certified is never minted
+            let c = self.certificate(&domain, &p1_id, amount)?;
+            let c2 = self.certificate(&domain, &p2_id, change)?;
             self.store.swap(
                 &note_ids,
                 &[(p1_id.clone(), amount), (p2_id.clone(), change)],
             )?;
-            return Ok(compact(json!({
-                "status": "OK",
-                "c": self.certificate(&domain, &p1_id, amount),
-                "c2": self.certificate(&domain, &p2_id, change),
-            })));
+            return Ok(json!({"status": "OK", "c": c, "c2": c2}));
         }
 
         // rotate is a merge of one: the refund is 0
         let merged = total + (note_ids.len() as u64 - 1) * s.base_fee_msat;
+        let c = self.certificate(&domain, &p1_id, merged)?;
         self.store.swap(&note_ids, &[(p1_id.clone(), merged)])?;
-        Ok(compact(json!({
-            "status": "OK",
-            "c": self.certificate(&domain, &p1_id, merged),
-        })))
+        Ok(json!({"status": "OK", "c": c}))
     }
 
     /// Reserve the notes and start paying `pr` (LUD-03 answers before the
@@ -719,11 +789,14 @@ impl AppState {
             return reject("Invoice already used by an earlier melt - use a fresh one.");
         }
         self.store.mark_pending(&note_ids, &hash)?;
-        if let Err(e) = self.store.record_melt(&hash, pr) {
-            // nothing was paid: release the reservation
-            let _ = self.store.restore_melt(&hash);
-            return Err(e.into());
-        }
+        let token = match self.store.record_melt(&hash, pr, &note_ids[0]) {
+            Ok(token) => token,
+            Err(e) => {
+                // nothing was paid: release the reservation
+                let _ = self.store.restore_melt(&hash);
+                return Err(e.into());
+            }
+        };
         // reconciliation must not mistake a payment being handed to the node
         // right now for one that never left
         self.track_melt(&hash, true);
@@ -737,12 +810,7 @@ impl AppState {
                 return reject(reason);
             }
         }
-        let (base, _) = self.settings.public_base_url_and_host(request_host);
-        Ok(compact(json!({
-            "status": "OK",
-            "pr": self.settings.verify_enabled.then_some(pr),
-            "verify": self.settings.verify_enabled.then(|| format!("{base}/verify/{hash}")),
-        })))
+        Ok(self.melt_answer(pr, &token, request_host))
     }
 
     /// A melt into this mint's own address fee invoice: the notes are
@@ -760,23 +828,15 @@ impl AppState {
         if invoice_msat != Some(total) {
             return reject(format!("Invoice must be for exactly {total} msat."));
         }
-        let username = self
-            .store
-            .pay_address_fee_with_notes(note_ids, &fee.payment_hash, total)?;
+        let (username, token) =
+            self.store
+                .pay_address_fee_with_notes(note_ids, &fee.payment_hash, total)?;
         log::info!(
             "REGISTER {username} (address fee {total} msat paid with {} note(s), {})",
             note_ids.len(),
             fee.payment_hash
         );
-        let (base, _) = self.settings.public_base_url_and_host(request_host);
-        Ok(compact(json!({
-            "status": "OK",
-            "pr": self.settings.verify_enabled.then_some(pr),
-            "verify": self
-                .settings
-                .verify_enabled
-                .then(|| format!("{base}/verify/{}", fee.payment_hash)),
-        })))
+        Ok(self.melt_answer(pr, &token, request_host))
     }
 
     fn track_melt(&self, payment_hash: &str, start: bool) {

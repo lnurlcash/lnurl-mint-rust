@@ -7,6 +7,10 @@ use std::{
 
 use crate::{db::NoteStore, ln::Ln};
 use anyhow::{Result, bail};
+use lnurlcash_core::{
+    fees::{MintFee, apply_mint_fee},
+    spend::spend_domain_of,
+};
 
 /// Everything the HTTP handlers, the admin API and background tasks share.
 #[derive(Debug, Clone)]
@@ -81,6 +85,10 @@ impl Settings {
         if self.min_sendable_msat == 0 || self.min_sendable_msat > self.max_sendable_msat {
             bail!("MIN_SENDABLE_MSAT must be in [1, MAX_SENDABLE_MSAT]");
         }
+        // LUD-25: a wallet reads any other base fee as unknown
+        if !self.base_fee_msat.is_multiple_of(1000) {
+            bail!("BASE_FEE_MSAT must be whole satoshis (a multiple of 1000)");
+        }
         if self.fee_ppm > 100_000 {
             bail!("FEE_PPM is capped at 100000 (10%)");
         }
@@ -112,11 +120,12 @@ impl Settings {
         (base, host)
     }
 
-    /// Every host this mint answers on: the domains a spend may be bound to.
+    /// Every host this mint answers on: the domains a spend may be bound to,
+    /// in LUD-25's form (lowercase, A-label, no port or trailing dot).
     pub fn spend_domains(&self) -> Vec<String> {
         let mut hosts = vec![];
         for url in std::iter::once(&self.base_url).chain(self.onion_url.as_ref()) {
-            if let Some(h) = hostname(url) {
+            if let Some(h) = spend_domain_of(url) {
                 if !hosts.contains(&h) {
                     hosts.push(h);
                 }
@@ -125,18 +134,30 @@ impl Settings {
         hosts
     }
 
-    /// The fee withheld from a mint of `amount_msat`, rounded up to a sat.
+    /// What a mint of `amount_msat` credits (LUD-25): `amount - base -
+    /// floor(amount * ppm / 1e6)`, rounded down to whole satoshis, the same
+    /// formula a wallet estimates with.
+    pub fn mint_credit_msat(&self, amount_msat: u64) -> u64 {
+        apply_mint_fee(
+            amount_msat,
+            MintFee {
+                base_fee_msat: self.base_fee_msat,
+                fee_ppm: self.fee_ppm,
+                address_fee_msat: None,
+            },
+        )
+    }
+
+    /// What a mint of `amount_msat` withholds: the fee, and the rounding.
     pub fn mint_fee_msat(&self, amount_msat: u64) -> u64 {
-        let percent = (amount_msat / 1_000_000) * self.fee_ppm
-            + ((amount_msat % 1_000_000) * self.fee_ppm) / 1_000_000;
-        (self.base_fee_msat + percent).div_ceil(1000) * 1000
+        amount_msat - self.mint_credit_msat(amount_msat)
     }
 
     /// The smallest amount worth advertising: one whose net clears `min_mint_msat`.
     pub fn min_sendable(&self) -> u64 {
         let mut amount = self.min_sendable_msat.max(self.min_mint_msat);
         // terminates: the fee is capped at 10% plus a constant
-        while amount.saturating_sub(self.mint_fee_msat(amount)) < self.min_mint_msat {
+        while self.mint_credit_msat(amount) < self.min_mint_msat {
             amount += 1000;
         }
         amount
@@ -223,13 +244,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fees_round_up_to_a_sat() {
-        let s = test_settings();
-        // 1000 + 0.2% of 1_000_000 = 3000
+    fn credits_round_down_to_a_sat() {
+        let mut s = test_settings();
+        // 1_000_000 - 1000 - 0.2% of 1_000_000 = 997_000
+        assert_eq!(s.mint_credit_msat(1_000_000), 997_000);
         assert_eq!(s.mint_fee_msat(1_000_000), 3000);
-        // 1000 + 0.2% of 10_500 = 1021 -> 2000
-        assert_eq!(s.mint_fee_msat(10_500), 2000);
-        assert!(s.min_sendable() - s.mint_fee_msat(s.min_sendable()) >= s.min_mint_msat);
+        // 10_500 - 1000 - 21 = 9479 -> 9000
+        assert_eq!(s.mint_credit_msat(10_500), 9000);
+        // 1_001_500 - 1000 - 2003 = 998_497 -> 998_000: the old fee, rounded
+        // up on its own, credited 998_000 too, but not at every amount
+        assert_eq!(s.mint_credit_msat(1_001_500), 998_000);
+        // 10_000_999 - 1000 - 20_001 = 9_979_998 -> 9_979_000, where the
+        // fee rounded up alone (22_000) left a credit that is not whole sats
+        assert_eq!(s.mint_credit_msat(10_000_999), 9_979_000);
+        assert!(s.mint_credit_msat(s.min_sendable()) >= s.min_mint_msat);
+        // fee-free still credits whole satoshis
+        (s.base_fee_msat, s.fee_ppm) = (0, 0);
+        assert_eq!(s.mint_credit_msat(10_999), 10_000);
+    }
+
+    #[test]
+    fn the_base_fee_is_whole_satoshis() {
+        let mut s = test_settings();
+        assert!(s.validate().is_ok());
+        s.base_fee_msat = 1500;
+        assert!(s.validate().is_err());
     }
 
     #[test]
@@ -261,5 +300,12 @@ mod tests {
             s.public_base_url(Some("evil.example")),
             "https://mint.example"
         );
+        // LUD-25's domain: A-label, without port or trailing dot
+        let s = Settings {
+            base_url: "https://Mïnt.Example.:8443/path".into(),
+            onion_url: None,
+            ..test_settings()
+        };
+        assert_eq!(s.spend_domains(), vec!["xn--mnt-zma.example"]);
     }
 }

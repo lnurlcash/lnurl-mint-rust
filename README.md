@@ -266,6 +266,33 @@ and it gets 120 seconds to stop gracefully. Every other setting in
 networks bitcoind keeps its cookie in a 0700 subdirectory; there, use an RPC
 user and password in an environment file.
 
+## Upgrading to LUD-25/26 as of luds fd80cdd
+
+This release follows lnurl/luds `fd80cdd` (lnurlcash-core 0.4.0, graded
+against lnurlcash-conformance 0.17.0). Nothing in the database needs
+migrating; a `verify_tokens` table is added on start. What changes for
+wallets:
+
+- Certificates (`c`, `c2`) are timed `cs1`s (69 bytes, signed at `t`).
+  Wallets on an older lnurlcash-core or kit cannot read them, and wallets on
+  the new ones cannot read the old ones: a holder re-fetches the certificate
+  with the informational GET. A note that cannot be certified (no node) is
+  refused rather than answered without `c`.
+- A burned note, or one mid-melt, answers the informational GET worth 0
+  with no certificate instead of `already in use` / `pending`; the callback
+  still answers those. A note never credited is `unknown note` (it was
+  `Unknown note.` at the GET, and `Invalid or already spent k1.` at the
+  callback).
+- Every withdrawRequest carries `payLink` (`/.well-known/lnurlp/mint`), and
+  the mint payRequest `mintPubkey`.
+- `/verify/` URLs are random tokens. A saved `/verify/<payment_hash>` link
+  answers `Not found`. A melt always carries `verify`; `VERIFY_ENABLED` now
+  only gates mint invoices.
+- A mint credits `amount - base - floor(amount * ppm / 1e6)` rounded down to
+  whole sats (before, the fee was rounded up on its own), and a split's
+  `amount` must be whole sats. `BASE_FEE_MSAT` must be a multiple of 1000, or
+  the mint refuses to start.
+
 ## Endpoints
 
 | | |
@@ -277,9 +304,9 @@ user and password in an environment file.
 | `GET /p/cb?amount=&comment=` | Mint: `comment` is `cp1<Q>` or a bearer note's hex `h`. |
 | `GET /p/<username>?amount=` | Auto-mint: once paid, credits the share's next unused note. |
 | `GET /p/<username>?amount=&k1=` | LUD-26 internal transfer: burns the note (`amount` its full value) and credits it, free of fees, to the share's next unused note. |
-| `GET /w?k1=<spend>` / `GET /w?p=<cp1 or h>` | Informational withdrawRequest; never burns. |
-| `GET /w/cb` | Melt (`k1`, `pr`), rotate (`k1`, `p1`), split (`k1`…, `amount`, `p1`, `p2`), merge (`k1`…, `p1`). |
-| `GET /verify/<payment_hash>` | LUD-21, for mint invoices and melts. |
+| `GET /w?k1=<spend>` / `GET /w?p=<cp1 or h>` | Informational withdrawRequest with `payLink`, `mintPubkey` and a timed `cs1` certificate `c`; never burns. A burned note, or one mid-melt, is worth 0 with no `c`; one never credited is `unknown note`. `Cache-Control: no-store`. |
+| `GET /w/cb` | Melt (`k1`, `pr`), rotate (`k1`, `p1`), split (`k1`…, `amount` in whole sats, `p1`, `p2`), merge (`k1`…, `p1`). A melt's `OK` carries `verify`; its retry, the same note into the same `pr`, gets the same answer. `Cache-Control: no-store`. |
+| `GET /verify/<token>` | LUD-21, by an unguessable token: for melts always, and for mint invoices unless `VERIFY_ENABLED=false`. A melt's answers `settled: false` in flight, `settled: true` with the preimage once burned, and `Not found` once its payment failed and the note was restored. |
 | `GET /.well-known/lnurlw/<username>` | Informational: node, bounds, outstanding total. |
 | `GET /.well-known/nostr.json?name=` | NIP-05. |
 | `GET /` | The mint's Lightning Address and its QR code. |

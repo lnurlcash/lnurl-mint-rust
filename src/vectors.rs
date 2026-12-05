@@ -2,7 +2,7 @@
 
 use lnurlcash_core::{
     recoverable::{decode_cx1, derive_note_pubkey, encode_cs1_with_amount},
-    signature::note_signature_message_for_hash,
+    signature::{note_signature_message_for_hash, verify_note_signature_hash},
 };
 
 use crate::mint::{Share, proves, share_note_id};
@@ -42,15 +42,26 @@ fn certificates_encode_as_the_vectors_do() {
     let v = &vectors("25")["certificates"];
     for case in v["cases"].as_array().unwrap() {
         let amount = case["amount_msat"].as_u64().unwrap();
+        let t = case["t"].as_u64().unwrap() as u32;
         assert_eq!(
-            note_signature_message_for_hash(s(v, "Q"), s(v, "domain"), amount).as_deref(),
+            note_signature_message_for_hash(s(v, "Q"), s(v, "domain"), amount, t).as_deref(),
             Some(s(case, "message"))
         );
         let sig: [u8; 65] = hex::decode(s(case, "signature"))
             .unwrap()
             .try_into()
             .unwrap();
-        assert_eq!(encode_cs1_with_amount(amount, &sig), s(case, "cs1"));
+        assert_eq!(encode_cs1_with_amount(amount, &sig, t), s(case, "cs1"));
+        assert_eq!(
+            verify_note_signature_hash(
+                s(v, "Q"),
+                s(v, "domain"),
+                amount,
+                s(case, "cs1"),
+                s(v, "mintPubkey")
+            ),
+            Some(t)
+        );
     }
 }
 
@@ -76,7 +87,8 @@ fn bearer_note_every_form_names_one_note() {
         .try_into()
         .unwrap();
     let amount = cert["amount_msat"].as_u64().unwrap();
-    assert_eq!(encode_cs1_with_amount(amount, &sig), s(cert, "cs1"));
+    let t = cert["t"].as_u64().unwrap() as u32;
+    assert_eq!(encode_cs1_with_amount(amount, &sig, t), s(cert, "cs1"));
 }
 
 #[test]
@@ -136,6 +148,64 @@ fn registration_proofs_verify() {
         assert!(
             !proves("delete", domain, username, bound, xp(signer), sig),
             "{action}"
+        );
+    }
+}
+
+#[test]
+fn a_timelock_note_opens_when_the_mints_clock_says_so() {
+    let v = &vectors("25")["timelock_note"];
+    for spend_case in v["spends"].as_array().unwrap() {
+        let parsed = spend::parse(s(spend_case, "cw1")).unwrap();
+        assert_eq!(parsed.note_id, s(v, "Q"));
+        for (clock, verdict) in spend_case["expect"].as_object().unwrap() {
+            let now: u64 = clock.parse().unwrap();
+            let outcome = spend::verify(&parsed, 0, &[s(v, "domain").into()], now);
+            assert_eq!(
+                outcome.is_none(),
+                verdict == "accepted",
+                "locktime {} at {now}: {outcome:?}",
+                spend_case["locktime"]
+            );
+        }
+    }
+}
+
+/// The domain a spend and a certificate are bound to: what this mint
+/// derives from its own base URL, and core from any withdraw link.
+#[test]
+fn domains_are_canonical() {
+    let v = &vectors("25")["domains"];
+    for (link, domain) in v["cases"].as_object().unwrap() {
+        assert_eq!(
+            lnurlcash_core::spend::spend_domain_of(link).as_deref(),
+            domain.as_str(),
+            "{link}"
+        );
+        if link.starts_with("http") {
+            let settings = crate::state::Settings {
+                base_url: link.clone(),
+                onion_url: None,
+                ..crate::state::test_settings()
+            };
+            assert_eq!(settings.spend_domains(), vec![domain.as_str().unwrap()]);
+        }
+    }
+}
+
+#[test]
+fn mint_credits_round_down_as_the_vectors_do() {
+    let v = &vectors("25")["fees"];
+    for case in v["mint"].as_array().unwrap() {
+        let settings = crate::state::Settings {
+            base_fee_msat: case["base_fee_msat"].as_u64().unwrap(),
+            fee_ppm: case["fee_ppm"].as_u64().unwrap(),
+            ..crate::state::test_settings()
+        };
+        assert_eq!(
+            settings.mint_credit_msat(case["amount_msat"].as_u64().unwrap()),
+            case["credited_msat"].as_u64().unwrap(),
+            "{case}"
         );
     }
 }

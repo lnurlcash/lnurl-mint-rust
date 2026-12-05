@@ -32,7 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/.well-known/nostr.json", get(nostr_json))
         .route("/p/cb", get(pay_callback))
         .route("/p/{username}", get(pay_callback_for_username))
-        .route("/verify/{payment_hash}", get(verify))
+        .route("/verify/{token}", get(verify))
         .route("/w", get(withdraw_request))
         .route("/w/cb", get(withdraw_callback))
         .with_state(state)
@@ -240,8 +240,18 @@ async fn unregister_username(
     )
 }
 
-async fn verify(State(state): State<AppState>, Path(payment_hash): Path<String>) -> Response {
-    respond(blocking(move || state.verify(&payment_hash.to_ascii_lowercase())).await)
+async fn verify(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    respond(blocking(move || state.verify(&token.to_ascii_lowercase())).await)
+}
+
+/// The withdraw endpoint and its callback carry spends in their query: no
+/// cache, browser or proxy may keep them (LUD-25).
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn withdraw_request(
@@ -252,12 +262,12 @@ async fn withdraw_request(
     // `amount` and `c` ride along on a note URL; they are ignored here
     let pairs = query_pairs(query);
     let host = owned_host(&headers);
-    respond(
+    no_store(respond(
         blocking(move || {
             state.withdraw_request(param(&pairs, "k1"), param(&pairs, "p"), host.as_deref())
         })
         .await,
-    )
+    ))
 }
 
 async fn withdraw_callback(
@@ -288,7 +298,7 @@ async fn withdraw_callback(
         )
     })
     .await;
-    respond(result)
+    no_store(respond(result))
 }
 
 fn escape(text: &str) -> String {
@@ -424,17 +434,36 @@ mod tests {
 
     use super::*;
     use crate::{
-        db::{INVALID_K1, NoteStore},
+        db::NoteStore,
         ln::{Ln, Network},
-        spend,
+        spend::{self, INVALID_K1, UNKNOWN_NOTE},
         state::test_settings,
     };
+
+    /// The stand-in node key every test mint certifies with.
+    const NODE_KEY: [u8; 32] = [9; 32];
+
+    fn node() -> Ln {
+        Ln::with_test_key(Network::Regtest, NODE_KEY)
+    }
 
     fn app() -> AppState {
         AppState::new(
             test_settings(),
             std::sync::Arc::new(NoteStore::in_memory().unwrap()),
-            Ln::new(Network::Regtest),
+            node(),
+        )
+    }
+
+    /// The time a certificate was signed at, if it certifies `h`'s note at
+    /// `amount_msat` on mint.example by this mint's node.
+    fn certified_at(state: &AppState, h: &str, amount_msat: u64, cs1: &Value) -> Option<u32> {
+        lnurlcash_core::signature::verify_note_signature_hash(
+            &spend::note_id_of_ref(h)?,
+            "mint.example",
+            amount_msat,
+            cs1.as_str()?,
+            &state.mint_pubkey()?,
         )
     }
 
@@ -506,12 +535,44 @@ mod tests {
             assert_eq!(v["k1"], k1, "echoes the secret it was queried with");
             assert_eq!(v["maxWithdrawable"], 50_000);
             assert_eq!(v["callback"], "https://mint.example/w/cb");
+            assert_eq!(v["payLink"], "https://mint.example/.well-known/lnurlp/mint");
+            assert_eq!(v["mintPubkey"].as_str(), state.mint_pubkey().as_deref());
+            // timed (LUD-25): signed now, never ahead of the mint's clock
+            let t = certified_at(&state, &h, 50_000, &v["c"]).expect("certified");
+            assert!(u64::from(t) <= crate::db::now() && u64::from(t) + 60 > crate::db::now());
         }
+        let v = get(&state, &format!("/w?p={h}")).await;
+        assert_eq!(v["maxWithdrawable"], 50_000);
+        assert!(v.get("k1").is_none());
+        // LUD-25's fixed reason for a note never credited, by k1 or by p
+        let (k1x, hx) = bearer(7);
         assert_eq!(
-            get(&state, &format!("/w?p={h}")).await["maxWithdrawable"],
-            50_000
+            reason(&get(&state, &format!("/w?k1={k1x}")).await),
+            UNKNOWN_NOTE
         );
-        assert_eq!(reason(&get(&state, "/w?k1=00").await), "Unknown note.");
+        assert_eq!(
+            reason(&get(&state, &format!("/w?p={hx}")).await),
+            UNKNOWN_NOTE
+        );
+        // what is no spend, or no note, names none: free text
+        assert_eq!(reason(&get(&state, "/w?k1=00").await), INVALID_K1);
+        assert_eq!(reason(&get(&state, "/w?p=00").await), "Invalid p.");
+    }
+
+    /// The withdraw endpoint and its callback carry spends: nothing may
+    /// cache them (LUD-25).
+    #[tokio::test]
+    async fn spends_are_never_cached() {
+        let state = app();
+        for uri in ["/w?k1=00", "/w/cb?k1=00&p1=00"] {
+            let req = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "mint.example")
+                .body(Body::empty())
+                .unwrap();
+            let res = router(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store", "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -521,24 +582,32 @@ mod tests {
         let (k1b, hb) = bearer(2);
         credit(&state, &h, 50_000);
         let uri = format!("/w/cb?k1={k1}&p1={hb}");
-        ok(&get(&state, &uri).await);
+        let first = get(&state, &uri).await;
+        ok(&first);
+        assert!(certified_at(&state, &hb, 50_000, &first["c"]).is_some());
         assert_eq!(value_of(&state, &k1b).await, 50_000);
-        // the same request again is the same rotate, not a double spend
-        ok(&get(&state, &uri).await);
+        // the same request again is the same rotate, not a double spend,
+        // and its output certified again
+        let retry = get(&state, &uri).await;
+        ok(&retry);
+        assert!(certified_at(&state, &hb, 50_000, &retry["c"]).is_some());
         assert_eq!(value_of(&state, &k1b).await, 50_000);
         // into anything else, the burned note is gone: LUD-25 answers a
         // burned note "already in use", which LUD-26 recovery counts as used
         let (_, hc) = bearer(3);
         let again = get(&state, &format!("/w/cb?k1={k1}&p1={hc}")).await;
         assert_eq!(reason(&again), "already in use");
-        assert_eq!(
-            reason(&get(&state, &format!("/w?k1={k1}")).await),
-            "already in use"
-        );
-        assert_eq!(
-            reason(&get(&state, &format!("/w?p={h}")).await),
-            "already in use"
-        );
+        // at the informational GET it is still a note, worth 0, uncertified
+        for uri in [format!("/w?k1={k1}"), format!("/w?p={h}")] {
+            let v = get(&state, &uri).await;
+            assert_eq!(v["tag"], "withdrawRequest", "{uri}");
+            assert_eq!(
+                (v["minWithdrawable"].as_u64(), v["maxWithdrawable"].as_u64()),
+                (Some(0), Some(0))
+            );
+            assert!(v.get("c").is_none(), "{uri}");
+            assert!(v["payLink"].is_string() && v["mintPubkey"].is_string());
+        }
     }
 
     #[tokio::test]
@@ -556,6 +625,8 @@ mod tests {
         ok(&v);
         assert_eq!(value_of(&state, &k1a).await, 20_000);
         assert_eq!(value_of(&state, &k1b).await, 50_000 - 20_000 - 1000);
+        assert!(certified_at(&state, &ha, 20_000, &v["c"]).is_some());
+        assert!(certified_at(&state, &hb, 29_000, &v["c2"]).is_some());
     }
 
     #[tokio::test]
@@ -569,11 +640,16 @@ mod tests {
         assert!(reason(&get(&state, &at("0")).await).starts_with("amount must be between"));
         assert!(reason(&get(&state, &at("50000")).await).starts_with("amount must be between"));
         assert_eq!(
-            reason(&get(&state, &at("49500")).await),
+            reason(&get(&state, &at("49000")).await),
             "insufficient value"
         );
+        // LUD-25: whole satoshis only
         assert_eq!(
-            reason(&get(&state, &format!("/w/cb?k1={k1}&amount=100&p1={ha}")).await),
+            reason(&get(&state, &at("20500")).await),
+            "amount must be whole satoshis."
+        );
+        assert_eq!(
+            reason(&get(&state, &format!("/w/cb?k1={k1}&amount=1000&p1={ha}")).await),
             "missing p2"
         );
         // nothing above burned anything
@@ -600,6 +676,18 @@ mod tests {
         let (_, hc) = bearer(3);
         credit(&state, &ha, 30_000);
         let v = get(&state, &format!("/w/cb?k1={k1a}&k1={k1b}&p1={hc}")).await;
+        assert_eq!(reason(&v), UNKNOWN_NOTE);
+        assert_eq!(value_of(&state, &k1a).await, 30_000);
+        // a spend that opens nothing, at another mint's domain: free text
+        let secret = [5u8; 32];
+        let here = encode_ck1(&sign_note_ownership(&secret, "mint.example").unwrap());
+        let q: [u8; 32] = hex::decode(spend::parse(&here).unwrap().note_id)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        credit(&state, &encode_cp1(&q), 30_000);
+        let elsewhere = encode_ck1(&sign_note_ownership(&secret, "other.example").unwrap());
+        let v = get(&state, &format!("/w/cb?k1={k1a}&k1={elsewhere}&p1={hc}")).await;
         assert_eq!(reason(&v), INVALID_K1);
         assert_eq!(value_of(&state, &k1a).await, 30_000);
     }
@@ -623,7 +711,7 @@ mod tests {
         let uri = format!("/w/cb?k1={k1a}&k1={k1b}&k1={cw1a}&p1={hc}");
         assert_eq!(reason(&get(&state, &uri).await), SAME_NOTE);
         // and as a split
-        let uri = format!("/w/cb?k1={cw1a}&k1={k1a}&amount=100&p1={hc}&p2={hb}");
+        let uri = format!("/w/cb?k1={cw1a}&k1={k1a}&amount=1000&p1={hc}&p2={hb}");
         assert_eq!(reason(&get(&state, &uri).await), SAME_NOTE);
         // nothing was burned
         assert_eq!(value_of(&state, &k1a).await, 30_000);
@@ -679,10 +767,7 @@ mod tests {
         // a plain hex preimage and a ck1 are two notes: they merge
         ok(&get(&state, &format!("/w/cb?k1={k1b}&k1={ck1}&p1={hc}")).await);
         assert_eq!(value_of(&state, &bearer(3).0).await, 30_000 + 20_000 + 1000);
-        assert_eq!(
-            reason(&get(&state, &format!("/w?k1={cw1}")).await),
-            "already in use"
-        );
+        assert_eq!(value_of(&state, &cw1).await, 0);
     }
 
     #[tokio::test]
@@ -697,7 +782,7 @@ mod tests {
             .unwrap();
         let cp1 = encode_cp1(&q);
         for (p1, p2) in [(&ha, &ha), (&ha, &cp1), (&cp1, &ha)] {
-            let uri = format!("/w/cb?k1={k1}&amount=100&p1={p1}&p2={p2}");
+            let uri = format!("/w/cb?k1={k1}&amount=1000&p1={p1}&p2={p2}");
             assert_eq!(
                 reason(&get(&state, &uri).await),
                 "p1 and p2 are the same note"
@@ -731,13 +816,17 @@ mod tests {
         let state = AppState::new(
             settings,
             std::sync::Arc::new(NoteStore::in_memory().unwrap()),
-            Ln::new(Network::Regtest),
+            node(),
         );
         let (k1, h) = bearer(1);
         let (_, ha) = bearer(2);
         let (_, hb) = bearer(3);
         credit(&state, &h, 50_000);
-        let v = get(&state, &format!("/w/cb?k1={k1}&amount=100&p1={ha}&p2={hb}")).await;
+        let v = get(
+            &state,
+            &format!("/w/cb?k1={k1}&amount=1000&p1={ha}&p2={hb}"),
+        )
+        .await;
         assert!(reason(&v).contains("sunsetting"));
         let v = get(&state, &format!("/p/cb?amount=20000&comment={ha}")).await;
         assert!(reason(&v).contains("sunsetting"));
@@ -954,7 +1043,7 @@ mod tests {
         let state = AppState::new(
             settings,
             std::sync::Arc::new(NoteStore::in_memory().unwrap()),
-            Ln::new(Network::Regtest),
+            node(),
         );
         // announced at mint@, the third Mint fees value
         let v = get(&state, "/.well-known/lnurlp/mint").await;
@@ -1011,19 +1100,24 @@ mod tests {
         // melting a note into it pays it here, with no node at all
         let v = get(&state, &format!("/w/cb?k1={k1}&pr={pr}")).await;
         ok(&v);
-        assert_eq!(v["verify"], format!("https://mint.example/verify/{hash}"));
-        assert_eq!(
-            reason(&get(&state, &format!("/w?k1={k1}")).await),
-            "already in use"
-        );
+        // an unguessable verify, never the payment hash (LUD-25)
+        let verify = v["verify"].as_str().unwrap().to_string();
+        assert!(verify.starts_with("https://mint.example/verify/") && !verify.contains(&hash));
+        assert_eq!(value_of(&state, &k1).await, 0);
+        // a retry is the same melt: the same verify, nothing burned twice
+        assert_eq!(get(&state, &format!("/w/cb?k1={k1}&pr={pr}")).await, v);
         assert_eq!(
             get(&state, uri).await["callback"],
             "https://mint.example/p/alice"
         );
-        let v = get(&state, &format!("/verify/{hash}")).await;
+        let v = get(&state, verify.trim_start_matches("https://mint.example")).await;
         assert_eq!(
             (v["settled"].as_bool(), v["pr"].as_str()),
             (Some(true), Some(pr.as_str()))
+        );
+        assert_eq!(
+            reason(&get(&state, &format!("/verify/{hash}")).await),
+            "Not found"
         );
         // paid once
         let (k1c, hc) = bearer(3);
@@ -1068,15 +1162,12 @@ mod tests {
             get(&state, &format!("/w?p={}", note(0))).await["maxWithdrawable"],
             30_000
         );
-        assert_eq!(
-            reason(&get(&state, &format!("/w?k1={k1}")).await),
-            "already in use"
-        );
+        assert_eq!(value_of(&state, &k1).await, 0);
         // a retry is answered as the first, and credits nothing more
         ok(&get(&state, &uri).await);
         assert_eq!(
             reason(&get(&state, &format!("/w?p={}", note(1))).await),
-            "Unknown note."
+            UNKNOWN_NOTE
         );
 
         // the next transfer skips a share note somebody already holds
@@ -1164,6 +1255,285 @@ mod tests {
             get(&state, &format!("/w?p={new_note}")).await["maxWithdrawable"],
             20_000
         );
+    }
+
+    /// A mint whose node melts: payments are handed over and stay in flight
+    /// until the test settles or fails them, as the node's events would.
+    fn melting_app(settings: crate::state::Settings, node_key: [u8; 32]) -> AppState {
+        AppState::new(
+            settings,
+            std::sync::Arc::new(NoteStore::in_memory().unwrap()),
+            Ln::with_test_payments(Network::Regtest, node_key),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_melt_is_followed_by_its_verify_and_retried_into_the_same_answer() {
+        let state = melting_app(test_settings(), NODE_KEY);
+        let (k1, h) = bearer(1);
+        credit(&state, &h, 50_000);
+        let (pr, hash) = regtest_invoice(41, 50_000);
+        let melt = format!("/w/cb?k1={k1}&pr={pr}");
+        let v = get(&state, &melt).await;
+        ok(&v);
+        let verify = v["verify"].as_str().unwrap().to_string();
+        // unguessable, never derived from the invoice (LUD-25)
+        assert!(verify.starts_with("https://mint.example/verify/") && !verify.contains(&hash));
+        let path = verify
+            .trim_start_matches("https://mint.example")
+            .to_string();
+
+        // in flight: worth 0 at the GET, pending at the callback, and a
+        // retry into the same invoice is the same melt
+        assert_eq!(value_of(&state, &k1).await, 0);
+        let (_, hb) = bearer(2);
+        assert_eq!(
+            reason(&get(&state, &format!("/w/cb?k1={k1}&p1={hb}")).await),
+            "pending"
+        );
+        assert_eq!(get(&state, &melt).await, v);
+        let (other, _) = regtest_invoice(42, 50_000);
+        assert_eq!(
+            reason(&get(&state, &format!("/w/cb?k1={k1}&pr={other}")).await),
+            "pending"
+        );
+        let polled = get(&state, &path).await;
+        assert_eq!(
+            (polled["settled"].as_bool(), polled.get("preimage")),
+            (Some(false), None)
+        );
+
+        // settled: the preimage, and still the same answer to a retry
+        state
+            .store
+            .finalize_melt(&hash, Some(&"ab".repeat(32)))
+            .unwrap();
+        let polled = get(&state, &path).await;
+        assert_eq!(polled["settled"], true);
+        assert_eq!(polled["preimage"], "ab".repeat(32));
+        assert_eq!(polled["pr"], pr.as_str());
+        assert_eq!(get(&state, &melt).await, v);
+        assert_eq!(
+            reason(&get(&state, &format!("/w/cb?k1={k1}&p1={hb}")).await),
+            "already in use"
+        );
+        // the old payment-hash URL names nothing
+        assert_eq!(
+            reason(&get(&state, &format!("/verify/{hash}")).await),
+            "Not found"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_melt_restores_the_note_and_its_verify_is_not_found() {
+        let state = melting_app(test_settings(), NODE_KEY);
+        let (k1, h) = bearer(1);
+        credit(&state, &h, 50_000);
+        let (pr, hash) = regtest_invoice(43, 50_000);
+        let v = get(&state, &format!("/w/cb?k1={k1}&pr={pr}")).await;
+        ok(&v);
+        let path = v["verify"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("https://mint.example")
+            .to_string();
+        state.store.restore_melt(&hash).unwrap();
+        assert_eq!(reason(&get(&state, &path).await), "Not found");
+        // outstanding again, worth what it was, and certified
+        assert_eq!(value_of(&state, &k1).await, 50_000);
+        // a failed melt is no accepted one: its invoice is not melted into again
+        let again = get(&state, &format!("/w/cb?k1={k1}&pr={pr}")).await;
+        assert!(reason(&again).starts_with("Invoice already used"));
+    }
+
+    #[tokio::test]
+    async fn split_and_merge_fees_follow_the_vectors() {
+        let raw = include_str!("../tests/vectors/25-vectors.json");
+        let fees = &serde_json::from_str::<Value>(raw).unwrap()["fees"];
+        for case in fees["split"].as_array().unwrap() {
+            let state = AppState::new(
+                crate::state::Settings {
+                    base_fee_msat: case["base_fee_msat"].as_u64().unwrap(),
+                    ..test_settings()
+                },
+                std::sync::Arc::new(NoteStore::in_memory().unwrap()),
+                node(),
+            );
+            let (k1, h) = bearer(1);
+            let (k1a, ha) = bearer(2);
+            let (k1b, hb) = bearer(3);
+            credit(&state, &h, case["value_in_msat"].as_u64().unwrap());
+            let amount = case["amount_msat"].as_u64().unwrap();
+            let v = get(
+                &state,
+                &format!("/w/cb?k1={k1}&amount={amount}&p1={ha}&p2={hb}"),
+            )
+            .await;
+            match &case["error"] {
+                Value::Null => {
+                    ok(&v);
+                    assert_eq!(value_of(&state, &k1a).await, case["p1_msat"], "{case}");
+                    assert_eq!(value_of(&state, &k1b).await, case["p2_msat"], "{case}");
+                }
+                Value::String(expected) => assert_eq!(reason(&v), expected, "{case}"),
+                _ => {
+                    reason(&v);
+                }
+            }
+        }
+        for case in fees["merge"].as_array().unwrap() {
+            let state = AppState::new(
+                crate::state::Settings {
+                    base_fee_msat: case["base_fee_msat"].as_u64().unwrap(),
+                    ..test_settings()
+                },
+                std::sync::Arc::new(NoteStore::in_memory().unwrap()),
+                node(),
+            );
+            let mut uri = String::from("/w/cb?");
+            for (i, value) in case["values_in_msat"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let (k1, h) = bearer(10 + i as u8);
+                credit(&state, &h, value.as_u64().unwrap());
+                uri.push_str(&format!("k1={k1}&"));
+            }
+            let (k1_out, h_out) = bearer(1);
+            ok(&get(&state, &format!("{uri}p1={h_out}")).await);
+            assert_eq!(value_of(&state, &k1_out).await, case["value_out_msat"]);
+        }
+    }
+
+    /// LUD-25's transcript, request by request, at this mint. Its paths,
+    /// descriptions and minimum differ from the transcript's SERVICE; every
+    /// field the protocol fixes must agree. Certificates are signed now, not
+    /// at the transcript's `t`, so they're checked for what they certify.
+    #[tokio::test]
+    async fn the_lud25_transcript_replays() {
+        let raw = include_str!("../tests/vectors/25-vectors.json");
+        let vectors: Value = serde_json::from_str(raw).unwrap();
+        let service_sk: [u8; 32] =
+            hex::decode(vectors["certificates"]["service_sk"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let state = melting_app(
+            crate::state::Settings {
+                fee_ppm: 0,
+                onion_url: None,
+                ..test_settings()
+            },
+            service_sk,
+        );
+        // the transcript's bearer note, worth 10000000 msat
+        let first = vectors["transcripts"]["steps"][1]["request"]
+            .as_str()
+            .unwrap();
+        let preimage = first.rsplit("k1=").next().unwrap();
+        credit(
+            &state,
+            &hex::encode(Sha256::digest(hex::decode(preimage).unwrap())),
+            10_000_000,
+        );
+
+        let origin = "https://mint.example";
+        let (mut pr, mut hash, mut verify) = (String::new(), String::new(), String::new());
+        let preimage_of_pr = "cd".repeat(32);
+        for step in vectors["transcripts"]["steps"].as_array().unwrap() {
+            if let Some(event) = step.get("event") {
+                assert_eq!(event, "the payment settles");
+                state
+                    .store
+                    .finalize_melt(&hash, Some(&preimage_of_pr))
+                    .unwrap();
+                continue;
+            }
+            let request = step["request"].as_str().unwrap().trim_start_matches("GET ");
+            let request = request.replace("<verify>", &verify);
+            if request.contains("<pr>") && pr.is_empty() {
+                // an invoice for the value of the note it melts
+                let k1 = request
+                    .split("k1=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap();
+                let value = value_of(&state, k1).await.as_u64().unwrap();
+                (pr, hash) = regtest_invoice(77, value);
+            }
+            let path = request.replace("<pr>", &pr);
+            let path = path.trim_start_matches(origin);
+            let got = get(&state, path).await;
+            let want = &step["response"];
+            let query: Vec<(String, String)> =
+                query_pairs(path.split_once('?').map(|(_, q)| q.to_string()));
+            let note_of = |name: &str| -> String {
+                let value = param(&query, name).unwrap();
+                spend::parse(value)
+                    .map(|p| p.note_id)
+                    .or_else(|| spend::note_id_of_ref(value))
+                    .unwrap()
+            };
+            let certifies = |cs1: &Value, note_id: &str, of: &Value| {
+                let amount =
+                    lnurlcash_core::recoverable::decode_cs1_with_amount(of.as_str().unwrap())
+                        .unwrap()
+                        .amount_msat;
+                lnurlcash_core::signature::verify_note_signature_hash(
+                    note_id,
+                    "mint.example",
+                    amount,
+                    cs1.as_str().unwrap_or_default(),
+                    want_key(&vectors),
+                )
+                .is_some()
+            };
+            for (key, expected) in want.as_object().unwrap() {
+                match key.as_str() {
+                    // this mint's own paths, wording and minimum
+                    "callback" if want["tag"] == "payRequest" => {}
+                    "defaultDescription" | "minSendable" | "maxSendable" => {}
+                    "metadata" => assert!(got[key].as_str().unwrap().contains("Mint fees: 1000,0")),
+                    "c" => {
+                        let note = if want["tag"] == "withdrawRequest" {
+                            note_of("k1")
+                        } else {
+                            note_of("p1")
+                        };
+                        assert!(certifies(&got["c"], &note, expected), "{path}: {got}");
+                    }
+                    "c2" => assert!(
+                        certifies(&got["c2"], &note_of("p2"), expected),
+                        "{path}: {got}"
+                    ),
+                    "verify" => {
+                        if verify.is_empty() {
+                            verify = got["verify"].as_str().unwrap().to_string();
+                        }
+                        assert_eq!(got["verify"], verify.as_str(), "{path}");
+                    }
+                    "pr" => assert_eq!(got["pr"], pr.as_str()),
+                    "preimage" if expected.is_null() => {
+                        assert!(got.get("preimage").is_none(), "{got}")
+                    }
+                    "preimage" => assert_eq!(got["preimage"], preimage_of_pr.as_str()),
+                    _ => assert_eq!(&got[key], expected, "{path}: {key} in {got}"),
+                }
+            }
+            // and nothing the transcript leaves out: no certificate on a note
+            // worth 0
+            if want.get("c").is_none() {
+                assert!(got.get("c").is_none(), "{path}: {got}");
+            }
+        }
+    }
+
+    fn want_key(vectors: &Value) -> &str {
+        vectors["certificates"]["mintPubkey"].as_str().unwrap()
     }
 
     #[tokio::test]

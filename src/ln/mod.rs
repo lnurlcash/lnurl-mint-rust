@@ -258,6 +258,14 @@ pub struct Ln {
     rgs_url: Option<String>,
     /// The graph's channel and node counts, and when they were taken.
     graph_counts: Mutex<Option<(Instant, usize, usize)>>,
+    /// Tests have no node, yet every note must be certified: a stand-in node
+    /// key that signs and names `mintPubkey` the way the node's would.
+    #[cfg(test)]
+    test_key: Option<ldk_node::bitcoin::secp256k1::SecretKey>,
+    /// Tests that melt: the node counts as running and every payment as
+    /// handed over, left in flight until the test settles or fails it.
+    #[cfg(test)]
+    test_payments: bool,
 }
 
 impl std::fmt::Debug for Ln {
@@ -300,6 +308,31 @@ impl Ln {
             lsp: None,
             rgs_url: None,
             graph_counts: Mutex::new(None),
+            #[cfg(test)]
+            test_key: None,
+            #[cfg(test)]
+            test_payments: false,
+        }
+    }
+
+    /// No node, but a node key that signs: what the HTTP tests run with.
+    #[cfg(test)]
+    pub fn with_test_key(network: Network, secret: [u8; 32]) -> Self {
+        Ln {
+            test_key: Some(
+                ldk_node::bitcoin::secp256k1::SecretKey::from_slice(&secret)
+                    .expect("a valid test key"),
+            ),
+            ..Ln::new(network)
+        }
+    }
+
+    /// A test node that also melts: see `test_payments`.
+    #[cfg(test)]
+    pub fn with_test_payments(network: Network, secret: [u8; 32]) -> Self {
+        Ln {
+            test_payments: true,
+            ..Ln::with_test_key(network, secret)
         }
     }
 
@@ -407,6 +440,10 @@ impl Ln {
             lsp: config.lsp,
             rgs_url: config.rgs_url,
             graph_counts: Mutex::new(None),
+            #[cfg(test)]
+            test_key: None,
+            #[cfg(test)]
+            test_payments: false,
         })
     }
 
@@ -427,6 +464,10 @@ impl Ln {
     /// melting are refused up front while it cannot, so no note is ever
     /// reserved for a payment that has no chance of leaving.
     pub fn ready(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.test_payments {
+            return Ok(());
+        }
         let node = self.node()?;
         if !node.status().is_running {
             bail!(NOT_RUNNING);
@@ -444,6 +485,11 @@ impl Ln {
 
     /// The node id: the `mintPubkey` certificates are signed with.
     pub fn node_id(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(key) = &self.test_key {
+            let secp = ldk_node::bitcoin::secp256k1::Secp256k1::new();
+            return Some(key.public_key(&secp).to_string());
+        }
         self.node.as_ref().map(|n| n.node_id().to_string())
     }
 
@@ -526,6 +572,10 @@ impl Ln {
     /// outcome arrives as an event (`events.rs`). The payment id is the
     /// payment hash, so a second send of one invoice is refused.
     pub fn pay(&self, bolt11: &str, maxfee_msat: u64) -> Result<(), PayError> {
+        #[cfg(test)]
+        if self.test_payments {
+            return Ok(());
+        }
         let node = self.node().map_err(|e| PayError::NotSent(e.to_string()))?;
         let invoice = Bolt11Invoice::from_str(bolt11.trim())
             .map_err(|e| PayError::NotSent(format!("not a BOLT-11 invoice: {e}")))?;
@@ -564,6 +614,13 @@ impl Ln {
     /// Lightning signmessage is (sha256d of the prefixed message): r || s ||
     /// recovery id, as LUD-25's `cs1` wants.
     pub fn sign_message(&self, message: &str) -> Result<[u8; 65]> {
+        #[cfg(test)]
+        if let Some(key) = &self.test_key {
+            return signature_from_zbase32(&ldk_node::lightning::util::message_signing::sign(
+                message.as_bytes(),
+                key,
+            ));
+        }
         let node = self.node()?;
         signature_from_zbase32(&node.sign_message(message.as_bytes()))
     }

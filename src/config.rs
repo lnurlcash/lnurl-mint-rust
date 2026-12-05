@@ -152,7 +152,8 @@ pub struct Config {
     #[arg(long, env = "SUNSET_DATE")]
     pub sunset_date: Option<String>,
 
-    /// Serve LUD-21 /verify for mint invoices and melts.
+    /// Hand out LUD-21 `verify` for mint invoices. A melt's `verify` is
+    /// LUD-25's and always on.
     #[arg(long, env = "VERIFY_ENABLED", default_value_t = true, action = clap::ArgAction::Set)]
     pub verify_enabled: bool,
 
